@@ -14,11 +14,13 @@
 // Cameras whose incoming FOV is well below the slider range (e.g. the ~26 degree title screen
 // camera) are left alone. Gameplay eases toward our value, so it always sits inside the range.
 //
-// Shop counters and other counter views are excluded: while the camera is running its talk engine
-// (dCamera_c::talktoCamera, camera mode 3), the FOV is left as the game set it. Those views frame
-// Link and the shopkeeper from a fixed spot with a narrow FOV of their own, and widening it swings
-// the camera into the counter. Field conversations with NPCs do not use that engine (they play a
-// camera script), so they are unaffected.
+// Shops are excluded: when you step up to a shop counter the game hands the camera to a scripted
+// camera event (the same path cutscenes use), and that camera places itself and picks its own FOV.
+// While such an event owns the camera the FOV is left exactly as the game set it; the slider comes
+// back the moment the event ends. The test is the game's own: dComIfGp_evmng_cameraPlay(), or the
+// camera's 0x20000000 flag, which is what dCamera_c::Run() checks before switching to the event
+// camera type. Conversations with NPCs out in the field do not go through it, so they are
+// unaffected.
 //
 // The mod writes a line to the log when that happens and when it stops, so a shop that still looks
 // wrong can be reported from the log.
@@ -49,9 +51,6 @@ DEFINE_HOOK(&dCamera_c::bumpCheck, CameraBumpCheck);
 
 namespace {
 
-// dCamera_c mode whose style algorithm is dCamera_c::talktoCamera.
-constexpr int kCamModeTalk = 3;
-
 constexpr int64_t kFovMin = 45;
 constexpr int64_t kFovMax = 90;
 constexpr int64_t kFovDefault = 60;
@@ -66,28 +65,19 @@ bool is_auru(fopAc_ac_c* actor) {
     return actor != nullptr && fopAcM_GetProfName(actor) == fpcNm_NPC_RAFREL_e;
 }
 
-// True while the camera is in its talk engine (camera mode 3, dCamera_c::talktoCamera): the shop
-// counter views and the like. See the note at the top of the file.
+// True while the game is driving the camera from a scripted camera event: cutscenes, and the
+// camera each shop sets up when you step up to a counter.
 //
-// The mode alone is not enough: a style whose algorithm is 10 (letCamera) does not use the mode
-// table, and the auto-camera style (algorithm 1, held while the player is in the talking state)
-// overrides the mode. Both are left out, exactly as Run() decides whether to call the style's
-// engine at all.
-bool is_shop_view(dCamera_c* cam) {
-    if (cam->Mode() != kCamModeTalk) {
-        return false;
-    }
-
-    if (cam->mCamStyle < 0 || cam->mCamStyle >= cam->mCamParam.mStyleNum) {
-        return false;
-    }
-
-    const int algorithm = cam->mCamParam.Algorythmn(cam->mCamStyle);
-    if (algorithm == 10 || algorithm == 1) {
-        return false;
-    }
-
-    return dComIfGp_checkCameraAttentionStatus(0, 0x2000) == 0;
+// This is the test the game itself uses to decide that an event owns the camera
+// (dCamera_c::Run(), dCamera_c::init() and dCamera_c::nextType() all check these two flags), and
+// when it is true the camera switches to its dedicated "Event" type. Those cameras place
+// themselves and pick their own FOV, so ours must not be written over the top of them.
+//
+// Checked on the camera rather than through dComIfGp_evmng_cameraPlay() on its own: the second
+// flag (0x20000000) is the case where the event camera is still being held after the event
+// manager has let go, and the game treats both the same way.
+bool is_scripted_camera(dCamera_c* cam) {
+    return dComIfGp_evmng_cameraPlay() != 0 || cam->chkFlag(0x20000000);
 }
 
 // Runs right before dCamera_c::bumpCheck(), i.e. at the same point the upstream patch sets the FOV.
@@ -124,14 +114,16 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         return HOOK_CONTINUE;
     }
 
-    // Shops keep their own camera: leave the FOV as the game set it.
-    if (is_shop_view(cam)) {
+    // Shops and cutscenes keep their own camera: leave the FOV as the game set it.
+    if (is_scripted_camera(cam)) {
         if (!g_shop_view_logged) {
             g_shop_view_logged = true;
             char msg[160];
             snprintf(msg, sizeof(msg),
-                     "FOV Slider: shop camera detected (mode %d, style %d, algorithm %d) - leaving its FOV alone",
-                     cam->Mode(), cam->mCamStyle, cam->mCamParam.Algorythmn(cam->mCamStyle));
+                     "FOV Slider: scripted camera in charge (type %d, mode %d, style %d, "
+                     "algorithm %d) - leaving its FOV alone",
+                     cam->Type(), cam->Mode(), cam->mCamStyle,
+                     cam->mCamParam.Algorythmn(cam->mCamStyle));
             svc_log->info(ctx, msg);
         }
         return HOOK_CONTINUE;
@@ -139,7 +131,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
 
     if (g_shop_view_logged) {
         g_shop_view_logged = false;
-        svc_log->info(ctx, "FOV Slider: out of the shop - slider active again");
+        svc_log->info(ctx, "FOV Slider: scripted camera over - slider active again");
     }
 
     cam->mFovy = static_cast<f32>(fov);
