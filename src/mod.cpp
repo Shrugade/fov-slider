@@ -1,29 +1,32 @@
 // FOV Slider: a Dusklight mod that adds a field of view setting.
 //
-// One setting, 45-90 degrees (vertical), default 60.
+// One setting, 45-90, default 60. It is a MULTIPLIER on the game's own vertical FOV: 60 means
+// "exactly what the game does", 90 means 1.5x wider, 45 means 0.75x (zoomed in).
 //
-// How it works: this mirrors the upstream FOV slider (TwilitRealm/dusklight PR #1991). That change
-// sets `mFovy = mViewCache.mFovy = <setting>` inside dCamera_c::Run(), right before it calls
-// bumpCheck(). Run() calls bumpCheck() at exactly that point every frame, so we pre-hook
-// dCamera_c::bumpCheck and make the same assignment. Camera position/target are untouched.
+// How it works: dCamera_c::Run() does `mFovy = mViewCache.mFovy;` right before it calls
+// bumpCheck(). mViewCache.mFovy is the game's own FOV state (the camera engines ease it toward
+// their target every frame); mFovy is the copy that gets stored on the camera and rendered. We
+// pre-hook bumpCheck and write ONLY mFovy (scaled). mViewCache.mFovy is never touched, so the
+// game's own easing keeps running exactly as in vanilla.
 //
 // Requires the `game` feature in CMakeLists.txt (FEATURES game fmt).
 //
 // Exclusions (the slider writes nothing in these cases, so the game's own FOV is used):
-//   - cameras whose incoming FOV is far below the slider range (title screen camera),
+//   - SHOP ROOMS, for as long as you are inside them (see below),
+//   - a shop's counter/browsing flow (dShopSystem_c::shop_process, 300 ms hold),
 //   - JStudio cutscenes (dDemo_c::getMode() != 0),
 //   - events involving Auru,
-//   - scripted event cameras while their camera script runs,
-//   - SHOPS (see below).
+//   - scripted event cameras while their camera script runs.
 //
-// Shops: shop NPCs derive from dShopSystem_c, and the game calls dShopSystem_c::shop_process every
-// frame while the shop's message flow is running. We pre-hook it and remember the time. While that
-// was within the last 300 ms, a shop is in charge and the slider stays out of the way.
+// Shop rooms: every shop NPC derives from dShopSystem_c and runs initShopSystem() when it starts.
+// We hook that and remember the stage name and room number it lives in. Only interior stages
+// (names starting with 'R', e.g. R_SP01, R_SP109, R_SP160) are remembered, so an outdoor stall does
+// not switch the slider off for a whole village. While the current stage and room match, the game's
+// own camera is left completely alone, from the first frame of entering to the last frame of
+// leaving. shop_process also marks the room, in case initShopSystem ran before we looked.
 //
-// Fallback: if that hook cannot be installed, we fall back to treating the talk camera as a shop.
-// dCamera_c::talktoCamera is entry 3 of dCamera_c::engine_tbl (letCamera 0, chaseCamera 1,
-// lockonCamera 2, talktoCamera 3, subjectCamera 4, ...), so its algorithm number is 3. The fallback
-// also affects ordinary NPC conversations, which is why it is only used when needed.
+// Fallback: if the shop_process hook cannot be installed we treat the talk camera (algorithm 3 in
+// dCamera_c::engine_tbl) as a shop view.
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -33,16 +36,17 @@
 #include "mods/svc/ui.h"
 
 #include "d/d_camera.h"  // dCamera_c
-#include "d/d_com_inf_game.h"  // dComIfGp_event_*
+#include "d/d_com_inf_game.h"  // dComIfGp_event_*, dComIfGp_getStartStageName, room control
 #include "d/d_demo.h"  // dDemo_c::getMode
-#include "d/d_cam_param.h"  // dCamParam_c: style ID, Algorythmn, Fovy
+#include "d/d_cam_param.h"  // dCamParam_c: Algorythmn
 #include "d/d_shop_system.h"  // dShopSystem_c
-#include "f_op/f_op_actor_mng.h"  // fopAcM_GetProfName
+#include "f_op/f_op_actor_mng.h"  // fopAcM_GetProfName, fopAcM_GetRoomNo
 #include "f_pc/f_pc_name.h"  // fpcNm_NPC_RAFREL_e
 
 #include <chrono>
 #include <cstdint>
 #include <cstdio>  // snprintf
+#include <cstring>
 
 DEFINE_MOD();  // once, in exactly one translation unit
 IMPORT_SERVICE(LogService, svc_log);
@@ -52,28 +56,77 @@ IMPORT_SERVICE(UiService, svc_ui);
 
 DEFINE_HOOK(&dCamera_c::bumpCheck, CameraBumpCheck);
 DEFINE_HOOK(&dShopSystem_c::shop_process, ShopProcess);
+DEFINE_HOOK(&dShopSystem_c::initShopSystem, ShopInit);
 
 namespace {
 
 constexpr int64_t kFovMin = 45;
 constexpr int64_t kFovMax = 90;
-constexpr int64_t kFovDefault = 60;
+constexpr int64_t kFovDefault = 60;  // the value that means "the game's own FOV"
 
-// Index of dCamera_c::talktoCamera in dCamera_c::engine_tbl (used only as a fallback).
+// Final safety clamp so a bad value can never produce a degenerate projection.
+constexpr float kHardMinFov = 10.0f;
+constexpr float kHardMaxFov = 150.0f;
+
+// Index of dCamera_c::talktoCamera in dCamera_c::engine_tbl (used only as a shop fallback).
 constexpr int kAlgorythmTalk = 3;
 
 using Clock = std::chrono::steady_clock;
 constexpr auto kShopHold = std::chrono::milliseconds(300);
 
-ConfigVarHandle g_fov = 0;  // int, vertical FOV in degrees
+ConfigVarHandle g_fov = 0;  // int, 45..90, 60 = game default
 
+// Shop flow (counter / browsing) timing.
 Clock::time_point g_shop_last_seen{};
 bool g_shop_ever_seen = false;
 bool g_shop_hook_ok = false;
-bool g_shop_view_logged = false;  // so the log says it once, not every frame
+bool g_shop_view_logged = false;
+
+// The interior room that a shop NPC lives in.
+struct ShopRoom {
+    char stage[16];
+    int room;
+    bool valid;
+};
+ShopRoom g_shop_room = {{0}, -1, false};
+
+// For the scene-change log line.
+char g_last_stage[16] = {0};
+int g_last_room = -2;
 
 bool shop_running() {
     return g_shop_ever_seen && (Clock::now() - g_shop_last_seen) < kShopHold;
+}
+
+// Remember the room a shop NPC is in. Only interior stages are remembered.
+void mark_shop_room(ModContext* ctx, fopAc_ac_c* npc) {
+    const char* stage = dComIfGp_getStartStageName();
+    if (stage == nullptr || stage[0] != 'R') {
+        return;
+    }
+    const int room = npc != nullptr ? static_cast<int>(fopAcM_GetRoomNo(npc))
+                                    : static_cast<int>(dComIfGp_roomControl_getStayNo());
+    if (g_shop_room.valid && g_shop_room.room == room &&
+        strncmp(g_shop_room.stage, stage, sizeof(g_shop_room.stage)) == 0) {
+        return;  // already remembered
+    }
+    snprintf(g_shop_room.stage, sizeof(g_shop_room.stage), "%s", stage);
+    g_shop_room.room = room;
+    g_shop_room.valid = true;
+
+    char msg[96];
+    snprintf(msg, sizeof(msg), "FOV Slider: shop room remembered: %s room %d", stage, room);
+    svc_log->info(ctx, msg);
+}
+
+// True while the player is in the remembered shop room.
+bool in_shop_room() {
+    if (!g_shop_room.valid) {
+        return false;
+    }
+    const char* stage = dComIfGp_getStartStageName();
+    return stage != nullptr && strncmp(stage, g_shop_room.stage, sizeof(g_shop_room.stage)) == 0 &&
+           static_cast<int>(dComIfGp_roomControl_getStayNo()) == g_shop_room.room;
 }
 
 // True if the actor is Auru (internal name "Rafrel").
@@ -86,50 +139,72 @@ bool is_scripted_camera(dCamera_c* cam) {
     return dComIfGp_evmng_cameraPlay() != 0 || cam->chkFlag(0x20000000);
 }
 
-// Runs every frame while a shop's message flow is executing.
-HookAction on_shop_process_pre(ModContext*, void*, void*, void*) {
-    g_shop_last_seen = Clock::now();
-    g_shop_ever_seen = true;
+// Runs when a shop NPC starts up.
+HookAction on_shop_init_pre(ModContext* ctx, void* args, void*, void*) {
+    auto* npc = mods::arg<dShopSystem_c*>(args, 0);
+    mark_shop_room(ctx, static_cast<fopAc_ac_c*>(npc));
     return HOOK_CONTINUE;
 }
 
-// Runs right before dCamera_c::bumpCheck(), i.e. at the same point the upstream patch sets the FOV.
+// Runs every frame while a shop's message flow is executing.
+HookAction on_shop_process_pre(ModContext* ctx, void* args, void*, void*) {
+    g_shop_last_seen = Clock::now();
+    g_shop_ever_seen = true;
+    auto* npc = mods::arg<dShopSystem_c*>(args, 0);
+    mark_shop_room(ctx, static_cast<fopAc_ac_c*>(npc));
+    return HOOK_CONTINUE;
+}
+
+// Runs right before dCamera_c::bumpCheck(), i.e. right after `mFovy = mViewCache.mFovy`.
 HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void* /*userdata*/) {
     auto* cam = mods::arg<dCamera_c*>(args, 0);  // arg 0 is `this`
     if (cam == nullptr) {
         return HOOK_CONTINUE;
     }
 
-    int64_t fov = kFovDefault;
-    svc_config->get_int(ctx, g_fov, &fov);
-    if (fov < kFovMin) fov = kFovMin;
-    if (fov > kFovMax) fov = kFovMax;
+    // One log line per scene change, so a shop that is not detected can be identified from the log.
+    {
+        const char* stage = dComIfGp_getStartStageName();
+        const int room = static_cast<int>(dComIfGp_roomControl_getStayNo());
+        if (stage != nullptr &&
+            (room != g_last_room || strncmp(stage, g_last_stage, sizeof(g_last_stage)) != 0)) {
+            snprintf(g_last_stage, sizeof(g_last_stage), "%s", stage);
+            g_last_room = room;
+            char msg[112];
+            snprintf(msg, sizeof(msg), "FOV Slider: scene %s room %d (shop room: %s)", stage, room,
+                     in_shop_room() ? "yes" : "no");
+            svc_log->info(ctx, msg);
+        }
+    }
 
-    // Shops keep the game's own FOV.
+    int64_t setting = kFovDefault;
+    svc_config->get_int(ctx, g_fov, &setting);
+    if (setting < kFovMin) setting = kFovMin;
+    if (setting > kFovMax) setting = kFovMax;
+
+    // At the default there is nothing to do: the game's FOV is used untouched.
+    if (setting == kFovDefault) {
+        return HOOK_CONTINUE;
+    }
+
+    // Shops keep the game's own FOV: the whole shop room, plus the counter/browsing flow.
     const int algorithm = cam->mCamParam.Algorythmn();
-    const bool shop = shop_running() || (!g_shop_hook_ok && algorithm == kAlgorythmTalk);
+    const bool shop = in_shop_room() || shop_running() ||
+                      (!g_shop_hook_ok && algorithm == kAlgorythmTalk);
     if (shop) {
         if (!g_shop_view_logged) {
             g_shop_view_logged = true;
-            char msg[192];
-            snprintf(msg, sizeof(msg),
-                     "FOV Slider: shop view (%s), camera algorithm %d, style %d, game FOV %.1f - "
-                     "slider off",
-                     shop_running() ? "shop_process" : "talk-camera fallback", algorithm,
-                     cam->mCamStyle, static_cast<double>(cam->mFovy));
+            char msg[128];
+            snprintf(msg, sizeof(msg), "FOV Slider: shop (%s), game FOV %.1f - slider off",
+                     in_shop_room() ? "shop room" : "shop flow",
+                     static_cast<double>(cam->mViewCache.mFovy));
             svc_log->info(ctx, msg);
         }
         return HOOK_CONTINUE;
     }
-
     if (g_shop_view_logged) {
         g_shop_view_logged = false;
-        svc_log->info(ctx, "FOV Slider: back on the slider");
-    }
-
-    // Cameras whose incoming FOV is far below the slider range (title screen) are left alone.
-    if (static_cast<float>(cam->mFovy) < static_cast<float>(kFovMin) - 5.0f) {
-        return HOOK_CONTINUE;
+        svc_log->info(ctx, "FOV Slider: left the shop, slider on");
     }
 
     // Scripted story cutscenes (JStudio demos): dDemo_c::getMode() is 0 when none is active.
@@ -149,8 +224,13 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         return HOOK_CONTINUE;
     }
 
-    cam->mFovy = static_cast<f32>(fov);
-    cam->mViewCache.mFovy = static_cast<f32>(fov);
+    // Scale the game's own FOV. Write ONLY mFovy: mViewCache.mFovy is the game's easing state and
+    // must stay the game's.
+    float scaled = static_cast<float>(cam->mViewCache.mFovy) *
+                   (static_cast<float>(setting) / static_cast<float>(kFovDefault));
+    if (scaled < kHardMinFov) scaled = kHardMinFov;
+    if (scaled > kHardMaxFov) scaled = kHardMaxFov;
+    cam->mFovy = static_cast<f32>(scaled);
 
     return HOOK_CONTINUE;
 }
@@ -162,7 +242,8 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     fov.kind = UI_CONTROL_NUMBER;
     fov.label = "Field of View";
     fov.help_rml =
-        "Vertical field of view in degrees (45 to 90). 60 is the default.";
+        "45 to 90. 60 is the game's own field of view. Lower zooms in, higher zooms out, "
+        "scaled from whatever the game uses in each room. Shops always use the game's view.";
     fov.binding = UI_BINDING_CONFIG_VAR;
     fov.config_var = g_fov;
     fov.min = kFovMin;
@@ -199,13 +280,19 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
             error, result, "failed to hook dCamera_c::bumpCheck (Dusklight version mismatch?)");
     }
 
-    // The shop hook is optional: without it we fall back to the talk camera check.
+    // The shop hooks are optional: each one that fails is reported and the others still work.
     g_shop_ever_seen = false;
+    g_shop_room.valid = false;
     g_shop_hook_ok = mods::hook::add_pre<ShopProcess>(on_shop_process_pre) == MOD_OK;
     if (!g_shop_hook_ok) {
         svc_log->warn(mod_ctx,
                       "FOV Slider: could not hook dShopSystem_c::shop_process; "
                       "using the talk camera as the shop check");
+    }
+    if (mods::hook::add_pre<ShopInit>(on_shop_init_pre) != MOD_OK) {
+        svc_log->warn(mod_ctx,
+                      "FOV Slider: could not hook dShopSystem_c::initShopSystem; "
+                      "shop rooms are only detected once a shop flow starts");
     }
 
     svc_log->info(mod_ctx, "FOV Slider loaded");
