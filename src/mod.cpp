@@ -14,11 +14,14 @@
 // Cameras whose incoming FOV is well below the slider range (e.g. the ~26 degree title screen
 // camera) are left alone. Gameplay eases toward our value, so it always sits inside the range.
 //
-// Shops and other counter views are excluded: while the player is in the talking state (status0
-// 0x400000, the same state nextMode() uses for `next_mode = 2` at a shop counter, the goron sumo,
-// etc.) and no camera script is running, the camera's FOV is left alone. Ordinary field
-// conversations with NPCs also use that state, but they play a camera script
-// (dComIfGp_evmng_cameraPlay()), so they are not affected.
+// Shop counters and other counter views are excluded: while the camera is running its talk engine
+// (dCamera_c::talktoCamera, camera mode 3), the FOV is left as the game set it. Those views frame
+// Link and the shopkeeper from a fixed spot with a narrow FOV of their own, and widening it swings
+// the camera into the counter. Field conversations with NPCs do not use that engine (they play a
+// camera script), so they are unaffected.
+//
+// The mod writes a line to the log when that happens and when it stops, so a shop that still looks
+// wrong can be reported from the log.
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -34,6 +37,7 @@
 #include "f_pc/f_pc_name.h"  // fpcNm_NPC_RAFREL_e
 
 #include <cstdint>
+#include <cstdio>  // snprintf
 
 DEFINE_MOD();  // once, in exactly one translation unit
 IMPORT_SERVICE(LogService, svc_log);
@@ -45,30 +49,45 @@ DEFINE_HOOK(&dCamera_c::bumpCheck, CameraBumpCheck);
 
 namespace {
 
+// dCamera_c mode whose style algorithm is dCamera_c::talktoCamera.
+constexpr int kCamModeTalk = 3;
+
 constexpr int64_t kFovMin = 45;
 constexpr int64_t kFovMax = 90;
 constexpr int64_t kFovDefault = 60;
 
 ConfigVarHandle g_fov = 0;  // int, vertical FOV in degrees
 
+// So the log says once, not every frame, whether a shop camera is being skipped.
+bool g_shop_view_logged = false;
+
 // True if the actor is Auru (internal name "Rafrel").
 bool is_auru(fopAc_ac_c* actor) {
     return actor != nullptr && fopAcM_GetProfName(actor) == fpcNm_NPC_RAFREL_e;
 }
 
-// True while the player is in the talking state (status0 0x400000) and no camera script is driving
-// the camera: shop counters, the goron sumo, and the like. See the note at the top of the file.
-bool is_talk_view() {
-    if (dComIfGp_evmng_cameraPlay()) {
+// True while the camera is in its talk engine (camera mode 3, dCamera_c::talktoCamera): the shop
+// counter views and the like. See the note at the top of the file.
+//
+// The mode alone is not enough: a style whose algorithm is 10 (letCamera) does not use the mode
+// table, and the auto-camera style (algorithm 1, held while the player is in the talking state)
+// overrides the mode. Both are left out, exactly as Run() decides whether to call the style's
+// engine at all.
+bool is_shop_view(dCamera_c* cam) {
+    if (cam->Mode() != kCamModeTalk) {
         return false;
     }
 
-    fopAc_ac_c* player = dComIfGp_getPlayer(0);
-    if (player == nullptr) {
+    if (cam->mCamStyle < 0 || cam->mCamStyle >= cam->mCamParam.mStyleNum) {
         return false;
     }
 
-    return dComIfGp_checkPlayerStatus0(fopAcM_GetID(player), 0x400000) != 0;
+    const int algorithm = cam->mCamParam.Algorythmn(cam->mCamStyle);
+    if (algorithm == 10 || algorithm == 1) {
+        return false;
+    }
+
+    return dComIfGp_checkCameraAttentionStatus(0, 0x2000) == 0;
 }
 
 // Runs right before dCamera_c::bumpCheck(), i.e. at the same point the upstream patch sets the FOV.
@@ -105,9 +124,22 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         return HOOK_CONTINUE;
     }
 
-    // Shops and other counter views keep their own camera: leave the FOV as the game set it.
-    if (is_talk_view()) {
+    // Shops keep their own camera: leave the FOV as the game set it.
+    if (is_shop_view(cam)) {
+        if (!g_shop_view_logged) {
+            g_shop_view_logged = true;
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "FOV Slider: shop camera detected (mode %d, style %d, algorithm %d) - leaving its FOV alone",
+                     cam->Mode(), cam->mCamStyle, cam->mCamParam.Algorythmn(cam->mCamStyle));
+            svc_log->info(ctx, msg);
+        }
         return HOOK_CONTINUE;
+    }
+
+    if (g_shop_view_logged) {
+        g_shop_view_logged = false;
+        svc_log->info(ctx, "FOV Slider: out of the shop - slider active again");
     }
 
     cam->mFovy = static_cast<f32>(fov);
