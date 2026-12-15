@@ -14,16 +14,19 @@
 // Cameras whose incoming FOV is well below the slider range (e.g. the ~26 degree title screen
 // camera) are left alone. Gameplay eases toward our value, so it always sits inside the range.
 //
-// Shops are excluded: when you step up to a shop counter the game hands the camera to a scripted
-// camera event (the same path cutscenes use), and that camera places itself and picks its own FOV.
-// While such an event owns the camera the FOV is left exactly as the game set it; the slider comes
-// back the moment the event ends. The test is the game's own: dComIfGp_evmng_cameraPlay(), or the
-// camera's 0x20000000 flag, which is what dCamera_c::Run() checks before switching to the event
-// camera type. Conversations with NPCs out in the field do not go through it, so they are
-// unaffected.
+// Shops are excluded completely: the slider is switched off for the whole shop, not just for the
+// moment the counter camera is up. Every shop in the game is an interior room stage (ST_ROOM),
+// which is also the only stage type that uses the counter and talk views, so that is the test:
+// while the stage type is ST_ROOM the hook writes nothing at all and the camera keeps whatever FOV
+// the game gives it, easing included. Turning it off per-frame was not enough: the shop camera
+// eases toward its own value, so any frame we wrote into made the view drift back and never settle.
 //
-// The mod writes a line to the log when that happens and when it stops, so a shop that still looks
-// wrong can be reported from the log.
+// Cutscenes and other scripted cameras are skipped separately, with the game's own test
+// (dComIfGp_evmng_cameraPlay(), or the camera's 0x20000000 flag). Conversations with NPCs out in
+// the field go through neither, so the slider still works there.
+//
+// The mod writes a line to the log when it switches off and when it comes back, so a shop that
+// still looks wrong can be reported from the log.
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -35,11 +38,11 @@
 #include "d/d_camera.h"  // dCamera_c
 #include "d/d_com_inf_game.h"  // dComIfGp_event_*
 #include "d/d_demo.h"  // dDemo_c::getMode
+#include "d/d_stage.h"  // dComIfGp_getStage, dStage_stagInfo_GetSTType, ST_ROOM
 #include "f_op/f_op_actor_mng.h"  // fopAcM_GetProfName
 #include "f_pc/f_pc_name.h"  // fpcNm_NPC_RAFREL_e
 
 #include <cstdint>
-#include <cstdio>  // snprintf
 
 DEFINE_MOD();  // once, in exactly one translation unit
 IMPORT_SERVICE(LogService, svc_log);
@@ -80,6 +83,24 @@ bool is_scripted_camera(dCamera_c* cam) {
     return dComIfGp_evmng_cameraPlay() != 0 || cam->chkFlag(0x20000000);
 }
 
+// True in a shop: every shop in the game is an interior room stage (ST_ROOM), which is also the
+// only stage type that uses the counter and talk views. The slider is switched off for the whole
+// stage rather than for the moment the counter camera is up, so nothing eases back to the slider
+// value between the counter view starting and our hook noticing.
+bool is_shop_stage() {
+    dStage_dt_c* stage_dt = dComIfGp_getStage();
+    if (stage_dt == nullptr) {
+        return false;
+    }
+
+    stage_stag_info_class* stag_info = stage_dt->getStagInfo();
+    if (stag_info == nullptr) {
+        return false;
+    }
+
+    return dStage_stagInfo_GetSTType(stag_info) == ST_ROOM;
+}
+
 // Runs right before dCamera_c::bumpCheck(), i.e. at the same point the upstream patch sets the FOV.
 HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void* /*userdata*/) {
     auto* cam = mods::arg<dCamera_c*>(args, 0);  // arg 0 is `this`
@@ -91,6 +112,21 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     svc_config->get_int(ctx, g_fov, &fov);
     if (fov < kFovMin) fov = kFovMin;
     if (fov > kFovMax) fov = kFovMax;
+
+    // In a shop the slider is off entirely: no write at all, so the camera keeps whatever FOV the
+    // game gives it, easing included.
+    if (is_shop_stage()) {
+        if (!g_shop_view_logged) {
+            g_shop_view_logged = true;
+            svc_log->info(ctx, "FOV Slider: in a shop - slider off until we leave");
+        }
+        return HOOK_CONTINUE;
+    }
+
+    if (g_shop_view_logged) {
+        g_shop_view_logged = false;
+        svc_log->info(ctx, "FOV Slider: out of the shop - slider on again");
+    }
 
     const float seen = static_cast<float>(cam->mFovy);
 
@@ -114,29 +150,9 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         return HOOK_CONTINUE;
     }
 
-    // Shops and cutscenes keep their own camera: leave the FOV as the game set it.
-    //
-    // The test is repeated here rather than only at the top of this function because the event
-    // camera's own style engine runs inside the same Run() call that we hooked into: the flags can
-    // flip between our entry and the point the FOV is written, and a shop that is only excluded
-    // some frames flickers. Returning without writing on every such frame keeps it steady.
+    // Cutscenes and other scripted cameras keep their own FOV: leave it as the game set it.
     if (is_scripted_camera(cam)) {
-        if (!g_shop_view_logged) {
-            g_shop_view_logged = true;
-            char msg[160];
-            snprintf(msg, sizeof(msg),
-                     "FOV Slider: scripted camera in charge (type %d, mode %d, style %d, "
-                     "algorithm %d) - leaving its FOV alone",
-                     cam->Type(), cam->Mode(), cam->mCamStyle,
-                     cam->mCamParam.Algorythmn(cam->mCamStyle));
-            svc_log->info(ctx, msg);
-        }
         return HOOK_CONTINUE;
-    }
-
-    if (g_shop_view_logged) {
-        g_shop_view_logged = false;
-        svc_log->info(ctx, "FOV Slider: scripted camera over - slider active again");
     }
 
     cam->mFovy = static_cast<f32>(fov);
