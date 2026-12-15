@@ -24,6 +24,7 @@
 #include "d/d_camera.h"  // dCamera_c
 
 #include <cstdint>
+#include <cstdio>
 
 DEFINE_MOD();  // once, in exactly one translation unit
 IMPORT_SERVICE(LogService, svc_log);
@@ -58,7 +59,9 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         static float s_lastSeen = -1.0f;
         const float seen = static_cast<float>(cam->mFovy);
         if (seen != s_lastSeen) {
-            svc_log->info(ctx, "camera fovy before override: %f", seen);
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "camera fovy before override: %.3f", seen);
+            svc_log->info(ctx, buf);
             s_lastSeen = seen;
         }
     }
