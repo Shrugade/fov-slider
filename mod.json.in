@@ -1,7 +1,7 @@
 {
-  "id": "com.example.my_mod",
-  "name": "My Mod",
+  "id": "com.shrugade.fov_slider",
+  "name": "FOV Slider",
   "version": "@PROJECT_VERSION@",
-  "author": "You",
-  "description": "An example Dusklight mod"
+  "author": "Shrugade",
+  "description": "Adds a field of view setting to Dusklight: an offset that keeps cutscene and aiming zoom, or a fixed vertical FOV."
 }
