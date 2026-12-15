@@ -54,20 +54,31 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     if (fov < kFovMin) fov = kFovMin;
     if (fov > kFovMax) fov = kFovMax;
 
-    // DEBUG (temporary): log the incoming FOV whenever it changes.
-    {
-        static float s_lastSeen = -1.0f;
-        const float seen = static_cast<float>(cam->mFovy);
-        if (seen != s_lastSeen) {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "camera fovy before override: %.3f", seen);
-            svc_log->info(ctx, buf);
-            s_lastSeen = seen;
-        }
+    const float seen = static_cast<float>(cam->mFovy);
+
+    // Gameplay eases toward our value, so it always sits inside the slider range. The title screen
+    // camera (~26 degrees) is far below it; leave such cameras alone.
+    if (seen < static_cast<float>(kFovMin) - 5.0f) {
+        return HOOK_CONTINUE;
     }
 
     cam->mFovy = static_cast<f32>(fov);
     cam->mViewCache.mFovy = static_cast<f32>(fov);
+
+    // DEBUG (temporary): log "incoming -> written" whenever either value changes.
+    {
+        static float s_lastSeen = -1.0f;
+        static int64_t s_lastWritten = -1;
+        if (seen != s_lastSeen || fov != s_lastWritten) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "camera fovy: %.3f -> %d", seen,
+                          static_cast<int>(fov));
+            svc_log->info(ctx, buf);
+            s_lastSeen = seen;
+            s_lastWritten = fov;
+        }
+    }
+
     return HOOK_CONTINUE;
 }
 
