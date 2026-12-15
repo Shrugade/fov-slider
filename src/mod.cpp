@@ -5,27 +5,25 @@
 // How it works: this mirrors the upstream FOV slider (TwilitRealm/dusklight PR #1991). That change
 // sets `mFovy = mViewCache.mFovy = <setting>` inside dCamera_c::Run(), right before it calls
 // bumpCheck(). Run() calls bumpCheck() at exactly that point every frame, so we pre-hook
-// dCamera_c::bumpCheck and make the same assignment. The camera's FOV is then stored and
-// interpolated by the game like any other camera value, and camera position/target are untouched,
-// so the camera keeps following Link exactly as in vanilla.
+// dCamera_c::bumpCheck and make the same assignment. Camera position/target are untouched.
 //
 // Requires the `game` feature in CMakeLists.txt (FEATURES game fmt).
 //
-// Cameras whose incoming FOV is well below the slider range (e.g. the ~26 degree title screen
-// camera) are left alone. Gameplay eases toward our value, so it always sits inside the range.
+// Exclusions (the slider writes nothing in these cases, so the game's own FOV is used):
+//   - cameras whose incoming FOV is far below the slider range (title screen camera),
+//   - JStudio cutscenes (dDemo_c::getMode() != 0),
+//   - events involving Auru,
+//   - scripted event cameras while their camera script runs,
+//   - SHOPS (see below).
 //
-// Shop views are excluded completely. Recognising one by a flag or a style ID did not work: the
-// event flags and the talk style are the same ones a town interior, a cutscene and an ordinary
-// conversation use, so every one of those lost the slider too. Comparing the requested FOV did not
-// work either: a field camera eases its FOV a fraction per frame, so during any zoom its request
-// sits below the slider for a while and the comparison switched the slider off in the field.
+// Shops: shop NPCs derive from dShopSystem_c, and the game calls dShopSystem_c::shop_process every
+// frame while the shop's message flow is running. We pre-hook it and remember the time. While that
+// was within the last 300 ms, a shop is in charge and the slider stays out of the way.
 //
-// What a shop view actually is: the engine dCamera_c::talktoCamera, the one the counter and the
-// shopkeeper's greeting run on. Run() calls it through engine_tbl[mCamParam.Algorythmn(mCamStyle)],
-// and that algorithm number is on the camera at the moment we are called. A field camera is
-// algorithm 0 (letCamera), a chase camera 1; the counter view is 14 or 15. So the slider is off
-// for the talk engines and on for everything else, which is a property of the camera in charge
-// rather than of the stage, the flags or the numbers it happens to want this frame.
+// Fallback: if that hook cannot be installed, we fall back to treating the talk camera as a shop.
+// dCamera_c::talktoCamera is entry 3 of dCamera_c::engine_tbl (letCamera 0, chaseCamera 1,
+// lockonCamera 2, talktoCamera 3, subjectCamera 4, ...), so its algorithm number is 3. The fallback
+// also affects ordinary NPC conversations, which is why it is only used when needed.
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -38,9 +36,11 @@
 #include "d/d_com_inf_game.h"  // dComIfGp_event_*
 #include "d/d_demo.h"  // dDemo_c::getMode
 #include "d/d_cam_param.h"  // dCamParam_c: style ID, Algorythmn, Fovy
+#include "d/d_shop_system.h"  // dShopSystem_c
 #include "f_op/f_op_actor_mng.h"  // fopAcM_GetProfName
 #include "f_pc/f_pc_name.h"  // fpcNm_NPC_RAFREL_e
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>  // snprintf
 
@@ -51,6 +51,7 @@ IMPORT_SERVICE(HookService, svc_hook);
 IMPORT_SERVICE(UiService, svc_ui);
 
 DEFINE_HOOK(&dCamera_c::bumpCheck, CameraBumpCheck);
+DEFINE_HOOK(&dShopSystem_c::shop_process, ShopProcess);
 
 namespace {
 
@@ -58,35 +59,38 @@ constexpr int64_t kFovMin = 45;
 constexpr int64_t kFovMax = 90;
 constexpr int64_t kFovDefault = 60;
 
-// Style algorithms that mean dCamera_c::talktoCamera: the shop counter view and the shopkeeper's
-// greeting. engine_tbl is indexed by this number in dCamera_c::Run().
-constexpr int kAlgorythmTalkA = 14;
-constexpr int kAlgorythmTalkB = 15;
+// Index of dCamera_c::talktoCamera in dCamera_c::engine_tbl (used only as a fallback).
+constexpr int kAlgorythmTalk = 3;
+
+using Clock = std::chrono::steady_clock;
+constexpr auto kShopHold = std::chrono::milliseconds(300);
 
 ConfigVarHandle g_fov = 0;  // int, vertical FOV in degrees
 
-// So the log says once, not every frame, whether a shop camera is being skipped.
-bool g_shop_view_logged = false;
+Clock::time_point g_shop_last_seen{};
+bool g_shop_ever_seen = false;
+bool g_shop_hook_ok = false;
+bool g_shop_view_logged = false;  // so the log says it once, not every frame
+
+bool shop_running() {
+    return g_shop_ever_seen && (Clock::now() - g_shop_last_seen) < kShopHold;
+}
 
 // True if the actor is Auru (internal name "Rafrel").
 bool is_auru(fopAc_ac_c* actor) {
     return actor != nullptr && fopAcM_GetProfName(actor) == fpcNm_NPC_RAFREL_e;
 }
 
-// True while an event owns the camera. On its own this is far too broad to switch the slider off:
-// it is set in ordinary interiors and during conversations. Callers combine it with a check that
-// an event camera script is actually running.
-//
-// This is the test the game itself uses to decide that an event owns the camera
-// (dCamera_c::Run(), dCamera_c::init() and dCamera_c::nextType() all check these two flags), and
-// when it is true the camera switches to its dedicated "Event" type. Those cameras place
-// themselves and pick their own FOV, so ours must not be written over the top of them.
-//
-// Checked on the camera rather than through dComIfGp_evmng_cameraPlay() on its own: the second
-// flag (0x20000000) is the case where the event camera is still being held after the event
-// manager has let go, and the game treats both the same way.
+// True while an event owns the camera (the same test the game uses to switch to its "Event" type).
 bool is_scripted_camera(dCamera_c* cam) {
     return dComIfGp_evmng_cameraPlay() != 0 || cam->chkFlag(0x20000000);
+}
+
+// Runs every frame while a shop's message flow is executing.
+HookAction on_shop_process_pre(ModContext*, void*, void*, void*) {
+    g_shop_last_seen = Clock::now();
+    g_shop_ever_seen = true;
+    return HOOK_CONTINUE;
 }
 
 // Runs right before dCamera_c::bumpCheck(), i.e. at the same point the upstream patch sets the FOV.
@@ -101,19 +105,18 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     if (fov < kFovMin) fov = kFovMin;
     if (fov > kFovMax) fov = kFovMax;
 
-    // Shop views switch the slider off entirely: the talk engine owns the camera and the FOV it
-    // set (85 down to 35 degrees across the counter), so nothing of ours is written.
+    // Shops keep the game's own FOV.
     const int algorithm = cam->mCamParam.Algorythmn();
-    if (algorithm == kAlgorythmTalkA || algorithm == kAlgorythmTalkB) {
+    const bool shop = shop_running() || (!g_shop_hook_ok && algorithm == kAlgorythmTalk);
+    if (shop) {
         if (!g_shop_view_logged) {
             g_shop_view_logged = true;
             char msg[192];
             snprintf(msg, sizeof(msg),
-                     "FOV Slider: talk engine %d in charge (style %d, style id %08x, type %d, "
-                     "mode %d) - slider off",
-                     algorithm, cam->mCamStyle,
-                     static_cast<unsigned>(cam->mCamParam.Id(cam->mCamStyle)), cam->Type(),
-                     cam->Mode());
+                     "FOV Slider: shop view (%s), camera algorithm %d, style %d, game FOV %.1f - "
+                     "slider off",
+                     shop_running() ? "shop_process" : "talk-camera fallback", algorithm,
+                     cam->mCamStyle, static_cast<double>(cam->mFovy));
             svc_log->info(ctx, msg);
         }
         return HOOK_CONTINUE;
@@ -124,24 +127,24 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         svc_log->info(ctx, "FOV Slider: back on the slider");
     }
 
-    // Don't touch the camera during scripted story cutscenes (JStudio demos). dDemo_c::getMode() is
-    // 0 when no demo is active, so any other value means a cutscene is playing or ending. Ordinary
-    // events such as NPC conversations are not affected.
+    // Cameras whose incoming FOV is far below the slider range (title screen) are left alone.
+    if (static_cast<float>(cam->mFovy) < static_cast<float>(kFovMin) - 5.0f) {
+        return HOOK_CONTINUE;
+    }
+
+    // Scripted story cutscenes (JStudio demos): dDemo_c::getMode() is 0 when none is active.
     if (dDemo_c::getMode() != 0) {
         return HOOK_CONTINUE;
     }
 
-    // Also leave events involving Auru alone (his conversations and the Auru's Memo hand-over).
+    // Events involving Auru.
     if (dComIfGp_event_runCheck() &&
         (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
          is_auru(dComIfGp_event_getTalkPartner()) || is_auru(dComIfGp_event_getItemPartner()))) {
         return HOOK_CONTINUE;
     }
 
-    // Cutscenes and other scripted cameras keep their own FOV, but only while their camera script
-    // is actually running (mEventData.mStaffIdx >= 0). The bare "an event is playing" flag is also
-    // set in ordinary interiors and while talking to people, which is what took the slider out of
-    // the rest of the game.
+    // Scripted event cameras keep their own FOV, but only while their camera script is running.
     if (is_scripted_camera(cam) && cam->mEventData.mStaffIdx >= 0) {
         return HOOK_CONTINUE;
     }
@@ -194,6 +197,15 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (result != MOD_OK) {
         return mods::set_error(
             error, result, "failed to hook dCamera_c::bumpCheck (Dusklight version mismatch?)");
+    }
+
+    // The shop hook is optional: without it we fall back to the talk camera check.
+    g_shop_ever_seen = false;
+    g_shop_hook_ok = mods::hook::add_pre<ShopProcess>(on_shop_process_pre) == MOD_OK;
+    if (!g_shop_hook_ok) {
+        svc_log->warn(mod_ctx,
+                      "FOV Slider: could not hook dShopSystem_c::shop_process; "
+                      "using the talk camera as the shop check");
     }
 
     svc_log->info(mod_ctx, "FOV Slider loaded");
