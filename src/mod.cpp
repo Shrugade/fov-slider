@@ -14,16 +14,21 @@
 // Cameras whose incoming FOV is well below the slider range (e.g. the ~26 degree title screen
 // camera) are left alone. Gameplay eases toward our value, so it always sits inside the range.
 //
-// Shops are excluded completely: the slider is switched off for the whole shop, not just for the
-// moment the counter camera is up. Every shop in the game is an interior room stage (ST_ROOM),
-// which is also the only stage type that uses the counter and talk views, so that is the test:
-// while the stage type is ST_ROOM the hook writes nothing at all and the camera keeps whatever FOV
-// the game gives it, easing included. Turning it off per-frame was not enough: the shop camera
-// eases toward its own value, so any frame we wrote into made the view drift back and never settle.
+// Shop views are excluded completely, and they are recognised by what they are rather than by the
+// word "shop": a counter view is a talk camera driven by the game's event system, and the shop
+// counter's own camera data is a talk style ("TT01") with a fixed map-tool FOV. Three things switch
+// the slider off:
 //
-// Cutscenes and other scripted cameras are skipped separately, with the game's own test
-// (dComIfGp_evmng_cameraPlay(), or the camera's 0x20000000 flag). Conversations with NPCs out in
-// the field go through neither, so the slider still works there.
+//  1. a camera event is playing (dComIfGp_evmng_cameraPlay(), or the camera's 0x20000000 flag) and
+//     the event's camera script is running (mEventData.mStaffIdx >= 0). The counter view, the
+//     shopkeeper's greeting, cutscenes and every other scripted camera go through here;
+//  2. the style in charge is a talk style (ID 'TT01') or the map-tool camera with a fixed FOV;
+//  3. the stage is an interior (ST_ROOM), the only stage type that has counters.
+//
+// While any of them holds the hook writes nothing at all, so the camera keeps the FOV the game
+// gives it, easing included. Turning it off only for the frames the counter camera was up was not
+// enough: that camera eases toward its own value, so any frame we wrote into made the view drift
+// back and never settle.
 //
 // The mod writes a line to the log when it switches off and when it comes back, so a shop that
 // still looks wrong can be reported from the log.
@@ -39,10 +44,12 @@
 #include "d/d_com_inf_game.h"  // dComIfGp_event_*
 #include "d/d_demo.h"  // dDemo_c::getMode
 #include "d/d_stage.h"  // dComIfGp_getStage, dStage_stagInfo_GetSTType, ST_ROOM
+#include "d/d_cam_param.h"  // dCamParam_c: style ID, Algorythmn, Fovy
 #include "f_op/f_op_actor_mng.h"  // fopAcM_GetProfName
 #include "f_pc/f_pc_name.h"  // fpcNm_NPC_RAFREL_e
 
 #include <cstdint>
+#include <cstdio>  // snprintf
 
 DEFINE_MOD();  // once, in exactly one translation unit
 IMPORT_SERVICE(LogService, svc_log);
@@ -83,10 +90,30 @@ bool is_scripted_camera(dCamera_c* cam) {
     return dComIfGp_evmng_cameraPlay() != 0 || cam->chkFlag(0x20000000);
 }
 
-// True in a shop: every shop in the game is an interior room stage (ST_ROOM), which is also the
-// only stage type that uses the counter and talk views. The slider is switched off for the whole
-// stage rather than for the moment the counter camera is up, so nothing eases back to the slider
-// value between the counter view starting and our hook noticing.
+// True while an event's camera script is actually driving the camera (the counter view, the
+// shopkeeper greeting, cutscenes). mStaffIdx is -1 whenever no camera action is running.
+bool is_event_camera_running(dCamera_c* cam) {
+    return is_scripted_camera(cam) && cam->mEventData.mStaffIdx >= 0;
+}
+
+// True when the style in charge is a talk camera or a fixed-FOV map-tool camera: the two shapes a
+// shop counter view takes. 'TT01' is the talk style (dCamera_c::talktoEvCamera falls back to it),
+// and the map-tool camera carries its own FOV in the stage/room data.
+bool is_talk_or_fixed_style(dCamera_c* cam) {
+    const int style = cam->mCamStyle;
+    if (style < 0 || style >= cam->mCamParam.mStyleNum) {
+        return false;
+    }
+
+    if (cam->mCamParam.Id(style) == 'TT01') {
+        return true;
+    }
+
+    // A map-tool camera that pinned its own FOV (Fovy() != 0) owns that value; ours would fight it.
+    return cam->mCamParam.Fovy() != 0;
+}
+
+// True in a shop or other interior room stage (ST_ROOM): the only stage type with counters.
 bool is_shop_stage() {
     dStage_dt_c* stage_dt = dComIfGp_getStage();
     if (stage_dt == nullptr) {
@@ -113,19 +140,27 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     if (fov < kFovMin) fov = kFovMin;
     if (fov > kFovMax) fov = kFovMax;
 
-    // In a shop the slider is off entirely: no write at all, so the camera keeps whatever FOV the
-    // game gives it, easing included.
-    if (is_shop_stage()) {
+    // Shop views switch the slider off entirely: no write at all, so the camera keeps whatever FOV
+    // the game gives it, easing included. See the note at the top of the file for the three tests.
+    if (is_event_camera_running(cam) || is_talk_or_fixed_style(cam) || is_shop_stage()) {
         if (!g_shop_view_logged) {
             g_shop_view_logged = true;
-            svc_log->info(ctx, "FOV Slider: in a shop - slider off until we leave");
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "FOV Slider: shop view (ST_ROOM %d, event cam %d, staff %d, style %d, "
+                     "style id %08x, map fov %d) - slider off",
+                     is_shop_stage() ? 1 : 0, is_event_camera_running(cam) ? 1 : 0,
+                     cam->mEventData.mStaffIdx, cam->mCamStyle,
+                     static_cast<unsigned>(cam->mCamParam.Id(cam->mCamStyle)),
+                     static_cast<int>(cam->mCamParam.Fovy()));
+            svc_log->info(ctx, msg);
         }
         return HOOK_CONTINUE;
     }
 
     if (g_shop_view_logged) {
         g_shop_view_logged = false;
-        svc_log->info(ctx, "FOV Slider: out of the shop - slider on again");
+        svc_log->info(ctx, "FOV Slider: out of the shop view - slider on again");
     }
 
     const float seen = static_cast<float>(cam->mFovy);
