@@ -1,25 +1,34 @@
 // FOV Slider: a Dusklight mod that adds a field of view setting.
 //
-// Mirrors the behavior of the in-progress upstream FOV slider (TwilitRealm/dusklight PR #1991):
-// one setting, 45-90 degrees, default 60, applied everywhere.
+// One setting, 45-90 degrees (vertical), default 60.
 //
-// Service-only mod (no game-code hooks). It registers a camera operator (CameraService 1.1) that
-// overrides the main camera's vertical FOV every frame, plus a settings panel under
-// Mods > FOV Slider. Disable the mod to return to the game's own FOV.
+// How it works: this mirrors the upstream FOV slider (TwilitRealm/dusklight PR #1991). That change
+// sets `mFovy = mViewCache.mFovy = <setting>` inside dCamera_c::Run(), right before it calls
+// bumpCheck(). Run() calls bumpCheck() at exactly that point every frame, so we pre-hook
+// dCamera_c::bumpCheck and make the same assignment. The camera's FOV is then stored and
+// interpolated by the game like any other camera value, and camera position/target are untouched,
+// so the camera keeps following Link exactly as in vanilla.
+//
+// Requires the `game` feature in CMakeLists.txt (FEATURES game fmt).
 
 #include "mods/service.hpp"
-#include "mods/svc/camera.h"
 #include "mods/svc/config.h"
+#include "mods/svc/hook.h"
+#include "mods/svc/hook.hpp"
 #include "mods/svc/log.h"
 #include "mods/svc/ui.h"
+
+#include "d/d_camera.h"  // dCamera_c
 
 #include <cstdint>
 
 DEFINE_MOD();  // once, in exactly one translation unit
 IMPORT_SERVICE(LogService, svc_log);
 IMPORT_SERVICE(ConfigService, svc_config);
-IMPORT_SERVICE(CameraService, svc_camera);
+IMPORT_SERVICE(HookService, svc_hook);
 IMPORT_SERVICE(UiService, svc_ui);
+
+DEFINE_HOOK(&dCamera_c::bumpCheck, CameraBumpCheck);
 
 namespace {
 
@@ -28,17 +37,22 @@ constexpr int64_t kFovMax = 90;
 constexpr int64_t kFovDefault = 60;
 
 ConfigVarHandle g_fov = 0;  // int, vertical FOV in degrees
-CameraOperatorHandle g_operator = 0;
 
-// Runs on the game thread every frame for the main camera. `state` starts out holding the game's
-// own eye/center/fovy; we replace only fovy and return true so the rest is kept as-is.
-bool operate_camera(ModContext* ctx, CameraOperatorState* state, void*) {
+// Runs right before dCamera_c::bumpCheck(), i.e. at the same point the upstream patch sets the FOV.
+HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void* /*userdata*/) {
+    auto* cam = mods::arg<dCamera_c*>(args, 0);  // arg 0 is `this`
+    if (cam == nullptr) {
+        return HOOK_CONTINUE;
+    }
+
     int64_t fov = kFovDefault;
     svc_config->get_int(ctx, g_fov, &fov);
     if (fov < kFovMin) fov = kFovMin;
     if (fov > kFovMax) fov = kFovMax;
-    state->fovy = static_cast<float>(fov);
-    return true;
+
+    cam->mFovy = static_cast<f32>(fov);
+    cam->mViewCache.mFovy = static_cast<f32>(fov);
+    return HOOK_CONTINUE;
 }
 
 ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
@@ -48,8 +62,7 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     fov.kind = UI_CONTROL_NUMBER;
     fov.label = "Field of View";
     fov.help_rml =
-        "Vertical field of view in degrees (45 to 90). 60 is the default. "
-        "Applies in gameplay and cutscenes.";
+        "Vertical field of view in degrees (45 to 90). 60 is the default.";
     fov.binding = UI_BINDING_CONFIG_VAR;
     fov.config_var = g_fov;
     fov.min = kFovMin;
@@ -80,12 +93,10 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         return mods::set_error(error, MOD_ERROR, "failed to register settings panel");
     }
 
-    CameraOperatorDesc op = CAMERA_OPERATOR_DESC_INIT;
-    op.debug_name = "fov_slider";
-    op.priority = 0;
-    op.operate = operate_camera;
-    if (svc_camera->register_camera_operator(mod_ctx, &op, &g_operator) != MOD_OK) {
-        return mods::set_error(error, MOD_ERROR, "failed to register camera operator");
+    ModResult result = mods::hook::add_pre<CameraBumpCheck>(on_bump_check_pre);
+    if (result != MOD_OK) {
+        return mods::set_error(
+            error, result, "failed to hook dCamera_c::bumpCheck (Dusklight version mismatch?)");
     }
 
     svc_log->info(mod_ctx, "FOV Slider loaded");
@@ -95,11 +106,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
 MOD_EXPORT ModResult mod_update(ModError*) { return MOD_OK; }
 
 MOD_EXPORT ModResult mod_shutdown(ModError*) {
-    // The loader also cleans these up, but being explicit is harmless.
-    if (g_operator != 0) {
-        svc_camera->unregister_camera_operator(mod_ctx, g_operator);
-        g_operator = 0;
-    }
+    // Hooks and config registrations are removed by the loader.
     return MOD_OK;
 }
 
