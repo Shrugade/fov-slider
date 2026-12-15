@@ -11,8 +11,8 @@
 //
 // Requires the `game` feature in CMakeLists.txt (FEATURES game fmt).
 //
-// TEMPORARY: this build logs the camera's FOV (before our override) whenever it changes, so we can
-// see what values the title screen, gameplay and cutscenes use. Remove the DEBUG block afterwards.
+// Cameras whose incoming FOV is well below the slider range (e.g. the ~26 degree title screen
+// camera) are left alone. Gameplay eases toward our value, so it always sits inside the range.
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -22,9 +22,12 @@
 #include "mods/svc/ui.h"
 
 #include "d/d_camera.h"  // dCamera_c
+#include "d/d_com_inf_game.h"  // dComIfGp_event_*
+#include "d/d_demo.h"  // dDemo_c::getMode
+#include "f_op/f_op_actor_mng.h"  // fopAcM_GetProfName
+#include "f_pc/f_pc_name.h"  // fpcNm_NPC_RAFREL_e
 
 #include <cstdint>
-#include <cstdio>
 
 DEFINE_MOD();  // once, in exactly one translation unit
 IMPORT_SERVICE(LogService, svc_log);
@@ -41,6 +44,11 @@ constexpr int64_t kFovMax = 90;
 constexpr int64_t kFovDefault = 60;
 
 ConfigVarHandle g_fov = 0;  // int, vertical FOV in degrees
+
+// True if the actor is Auru (internal name "Rafrel").
+bool is_auru(fopAc_ac_c* actor) {
+    return actor != nullptr && fopAcM_GetProfName(actor) == fpcNm_NPC_RAFREL_e;
+}
 
 // Runs right before dCamera_c::bumpCheck(), i.e. at the same point the upstream patch sets the FOV.
 HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void* /*userdata*/) {
@@ -62,22 +70,22 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         return HOOK_CONTINUE;
     }
 
+    // Don't touch the camera during scripted story cutscenes (JStudio demos). dDemo_c::getMode() is
+    // 0 when no demo is active, so any other value means a cutscene is playing or ending. Ordinary
+    // events such as NPC conversations are not affected.
+    if (dDemo_c::getMode() != 0) {
+        return HOOK_CONTINUE;
+    }
+
+    // Also leave events involving Auru alone (his conversations and the Auru's Memo hand-over).
+    if (dComIfGp_event_runCheck() &&
+        (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
+         is_auru(dComIfGp_event_getTalkPartner()) || is_auru(dComIfGp_event_getItemPartner()))) {
+        return HOOK_CONTINUE;
+    }
+
     cam->mFovy = static_cast<f32>(fov);
     cam->mViewCache.mFovy = static_cast<f32>(fov);
-
-    // DEBUG (temporary): log "incoming -> written" whenever either value changes.
-    {
-        static float s_lastSeen = -1.0f;
-        static int64_t s_lastWritten = -1;
-        if (seen != s_lastSeen || fov != s_lastWritten) {
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), "camera fovy: %.3f -> %d", seen,
-                          static_cast<int>(fov));
-            svc_log->info(ctx, buf);
-            s_lastSeen = seen;
-            s_lastWritten = fov;
-        }
-    }
 
     return HOOK_CONTINUE;
 }
