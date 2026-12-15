@@ -16,18 +16,16 @@
 //
 // Shop views are excluded completely. Recognising one by a flag or a style ID did not work: the
 // event flags and the talk style are the same ones a town interior, a cutscene and an ordinary
-// conversation use, so every one of those lost the slider too. A shop view is instead recognised
-// by what it does: it frames the counter at a fixed spot and asks for a narrow FOV of its own
-// (talktoCamera runs 85 down to 35 degrees), and the value it asks for is written into the view
-// cache before Run() hands the camera to us.
+// conversation use, so every one of those lost the slider too. Comparing the requested FOV did not
+// work either: a field camera eases its FOV a fraction per frame, so during any zoom its request
+// sits below the slider for a while and the comparison switched the slider off in the field.
 //
-// So the hook compares. If the FOV the game just asked for is well below what the slider is set
-// to, the camera in charge owns that number and we leave it alone. Otherwise the slider is
-// applied as usual. That covers the counter view and the shopkeeper's greeting wherever they are,
-// and leaves field gameplay, dungeons, cutscenes and ordinary NPC conversations on the slider.
-//
-// The mod writes a line to the log when it switches off and when it comes back, so a shop that
-// still looks wrong can be reported from the log.
+// What a shop view actually is: the engine dCamera_c::talktoCamera, the one the counter and the
+// shopkeeper's greeting run on. Run() calls it through engine_tbl[mCamParam.Algorythmn(mCamStyle)],
+// and that algorithm number is on the camera at the moment we are called. A field camera is
+// algorithm 0 (letCamera), a chase camera 1; the counter view is 14 or 15. So the slider is off
+// for the talk engines and on for everything else, which is a property of the camera in charge
+// rather than of the stage, the flags or the numbers it happens to want this frame.
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -60,10 +58,10 @@ constexpr int64_t kFovMin = 45;
 constexpr int64_t kFovMax = 90;
 constexpr int64_t kFovDefault = 60;
 
-// How much narrower than the slider a camera's own request has to be before we treat the number as
-// the camera's own. Field gameplay eases toward the slider value, so it never drops this far below
-// it; a shop view asks for 35-50 degrees against a slider of 60 and above.
-constexpr float kNarrowMargin = 10.0f;
+// Style algorithms that mean dCamera_c::talktoCamera: the shop counter view and the shopkeeper's
+// greeting. engine_tbl is indexed by this number in dCamera_c::Run().
+constexpr int kAlgorythmTalkA = 14;
+constexpr int kAlgorythmTalkB = 15;
 
 ConfigVarHandle g_fov = 0;  // int, vertical FOV in degrees
 
@@ -103,27 +101,19 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     if (fov < kFovMin) fov = kFovMin;
     if (fov > kFovMax) fov = kFovMax;
 
-    // The FOV the camera in charge just asked for, before we overwrite it. Run() sets this from
-    // the style's own engine a few instructions before it calls bumpCheck().
-    const float asked = static_cast<float>(cam->mViewCache.mFovy);
-
-    // A shop view (counter view, shopkeeper greeting) asks for a narrow FOV of its own. Anything
-    // that wants noticeably less than the slider value is owning that number: leave it alone.
-    //
-    // This is what keeps the slider out of shops without also keeping it out of the field: the
-    // event flags and the talk style a shop view uses are the same ones ordinary interiors,
-    // cutscenes and conversations use, so those tests switched the slider off everywhere.
-    const float slider = static_cast<float>(fov);
-    const float narrow = slider - kNarrowMargin;
-    if (asked > 0.0f && asked < narrow) {
+    // Shop views switch the slider off entirely: the talk engine owns the camera and the FOV it
+    // set (85 down to 35 degrees across the counter), so nothing of ours is written.
+    const int algorithm = cam->mCamParam.Algorythmn();
+    if (algorithm == kAlgorythmTalkA || algorithm == kAlgorythmTalkB) {
         if (!g_shop_view_logged) {
             g_shop_view_logged = true;
             char msg[192];
             snprintf(msg, sizeof(msg),
-                     "FOV Slider: camera owns its FOV (asked %.1f, slider %.1f, style %d, "
-                     "style id %08x) - slider off",
-                     static_cast<double>(asked), static_cast<double>(slider), cam->mCamStyle,
-                     static_cast<unsigned>(cam->mCamParam.Id(cam->mCamStyle)));
+                     "FOV Slider: talk engine %d in charge (style %d, style id %08x, type %d, "
+                     "mode %d) - slider off",
+                     algorithm, cam->mCamStyle,
+                     static_cast<unsigned>(cam->mCamParam.Id(cam->mCamStyle)), cam->Type(),
+                     cam->Mode());
             svc_log->info(ctx, msg);
         }
         return HOOK_CONTINUE;
@@ -133,9 +123,6 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         g_shop_view_logged = false;
         svc_log->info(ctx, "FOV Slider: back on the slider");
     }
-
-    // The title screen camera (~26 degrees) is far below the slider range for the same reason;
-    // the test above already covers it.
 
     // Don't touch the camera during scripted story cutscenes (JStudio demos). dDemo_c::getMode() is
     // 0 when no demo is active, so any other value means a cutscene is playing or ending. Ordinary
