@@ -115,6 +115,11 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     }
 
     // Shops and cutscenes keep their own camera: leave the FOV as the game set it.
+    //
+    // The test is repeated here rather than only at the top of this function because the event
+    // camera's own style engine runs inside the same Run() call that we hooked into: the flags can
+    // flip between our entry and the point the FOV is written, and a shop that is only excluded
+    // some frames flickers. Returning without writing on every such frame keeps it steady.
     if (is_scripted_camera(cam)) {
         if (!g_shop_view_logged) {
             g_shop_view_logged = true;
