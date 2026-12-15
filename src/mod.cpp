@@ -13,6 +13,12 @@
 //
 // Cameras whose incoming FOV is well below the slider range (e.g. the ~26 degree title screen
 // camera) are left alone. Gameplay eases toward our value, so it always sits inside the range.
+//
+// Shops and other counter views are excluded: while the player is in the talking state (status0
+// 0x400000, the same state nextMode() uses for `next_mode = 2` at a shop counter, the goron sumo,
+// etc.) and no camera script is running, the camera's FOV is left alone. Ordinary field
+// conversations with NPCs also use that state, but they play a camera script
+// (dComIfGp_evmng_cameraPlay()), so they are not affected.
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -50,6 +56,21 @@ bool is_auru(fopAc_ac_c* actor) {
     return actor != nullptr && fopAcM_GetProfName(actor) == fpcNm_NPC_RAFREL_e;
 }
 
+// True while the player is in the talking state (status0 0x400000) and no camera script is driving
+// the camera: shop counters, the goron sumo, and the like. See the note at the top of the file.
+bool is_talk_view() {
+    if (dComIfGp_evmng_cameraPlay()) {
+        return false;
+    }
+
+    fopAc_ac_c* player = dComIfGp_getPlayer(0);
+    if (player == nullptr) {
+        return false;
+    }
+
+    return dComIfGp_checkPlayerStatus0(fopAcM_GetID(player), 0x400000) != 0;
+}
+
 // Runs right before dCamera_c::bumpCheck(), i.e. at the same point the upstream patch sets the FOV.
 HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void* /*userdata*/) {
     auto* cam = mods::arg<dCamera_c*>(args, 0);  // arg 0 is `this`
@@ -81,6 +102,11 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     if (dComIfGp_event_runCheck() &&
         (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
          is_auru(dComIfGp_event_getTalkPartner()) || is_auru(dComIfGp_event_getItemPartner()))) {
+        return HOOK_CONTINUE;
+    }
+
+    // Shops and other counter views keep their own camera: leave the FOV as the game set it.
+    if (is_talk_view()) {
         return HOOK_CONTINUE;
     }
 
