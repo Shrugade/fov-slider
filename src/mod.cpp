@@ -14,22 +14,17 @@
 // Cameras whose incoming FOV is well below the slider range (e.g. the ~26 degree title screen
 // camera) are left alone. Gameplay eases toward our value, so it always sits inside the range.
 //
-// Shop views are excluded completely, and they are recognised by what they are rather than by the
-// word "shop" or by the stage. Two things switch the slider off:
+// Shop views are excluded completely. Recognising one by a flag or a style ID did not work: the
+// event flags and the talk style are the same ones a town interior, a cutscene and an ordinary
+// conversation use, so every one of those lost the slider too. A shop view is instead recognised
+// by what it does: it frames the counter at a fixed spot and asks for a narrow FOV of its own
+// (talktoCamera runs 85 down to 35 degrees), and the value it asks for is written into the view
+// cache before Run() hands the camera to us.
 //
-//  1. a camera event is playing (dComIfGp_evmng_cameraPlay(), or the camera's 0x20000000 flag) and
-//     the event's camera script is running (mEventData.mStaffIdx >= 0). The counter view, the
-//     shopkeeper's greeting, cutscenes and every other scripted camera go through here;
-//  2. the style in charge is the talk style 'TT01' (dCamera_c::talktoEvCamera falls back to it),
-//     which is the camera a counter view runs on.
-//
-// Both are camera states, not stage states, so field gameplay, dungeons and interiors that are not
-// a shop keep the slider.
-//
-// While either holds the hook writes nothing at all, so the camera keeps the FOV the game gives it,
-// easing included. Turning it off only for the frames the counter camera was up was not enough:
-// that camera eases toward its own value, so any frame we wrote into made the view drift back and
-// never settle.
+// So the hook compares. If the FOV the game just asked for is well below what the slider is set
+// to, the camera in charge owns that number and we leave it alone. Otherwise the slider is
+// applied as usual. That covers the counter view and the shopkeeper's greeting wherever they are,
+// and leaves field gameplay, dungeons, cutscenes and ordinary NPC conversations on the slider.
 //
 // The mod writes a line to the log when it switches off and when it comes back, so a shop that
 // still looks wrong can be reported from the log.
@@ -65,6 +60,11 @@ constexpr int64_t kFovMin = 45;
 constexpr int64_t kFovMax = 90;
 constexpr int64_t kFovDefault = 60;
 
+// How much narrower than the slider a camera's own request has to be before we treat the number as
+// the camera's own. Field gameplay eases toward the slider value, so it never drops this far below
+// it; a shop view asks for 35-50 degrees against a slider of 60 and above.
+constexpr float kNarrowMargin = 10.0f;
+
 ConfigVarHandle g_fov = 0;  // int, vertical FOV in degrees
 
 // So the log says once, not every frame, whether a shop camera is being skipped.
@@ -75,8 +75,9 @@ bool is_auru(fopAc_ac_c* actor) {
     return actor != nullptr && fopAcM_GetProfName(actor) == fpcNm_NPC_RAFREL_e;
 }
 
-// True while the game is driving the camera from a scripted camera event: cutscenes, and the
-// camera each shop sets up when you step up to a counter.
+// True while an event owns the camera. On its own this is far too broad to switch the slider off:
+// it is set in ordinary interiors and during conversations. Callers combine it with a check that
+// an event camera script is actually running.
 //
 // This is the test the game itself uses to decide that an event owns the camera
 // (dCamera_c::Run(), dCamera_c::init() and dCamera_c::nextType() all check these two flags), and
@@ -88,28 +89,6 @@ bool is_auru(fopAc_ac_c* actor) {
 // manager has let go, and the game treats both the same way.
 bool is_scripted_camera(dCamera_c* cam) {
     return dComIfGp_evmng_cameraPlay() != 0 || cam->chkFlag(0x20000000);
-}
-
-// True while an event's camera script is actually driving the camera (the counter view, the
-// shopkeeper greeting, cutscenes). mStaffIdx is -1 whenever no camera action is running.
-bool is_event_camera_running(dCamera_c* cam) {
-    return is_scripted_camera(cam) && cam->mEventData.mStaffIdx >= 0;
-}
-
-// True when the style in charge is a talk camera: the shape a shop counter view takes.
-// dCamera_c::talktoEvCamera() falls back to the talk style 'TT01', so that ID is the camera the
-// counter and the shopkeeper's greeting run on.
-//
-// Deliberately not extended to "the map-tool camera has a FOV set": mMapToolFovy is 0xFF when the
-// camera data does not pin one, so a non-zero test matched nearly every camera in the game and
-// switched the slider off everywhere.
-bool is_talk_style(dCamera_c* cam) {
-    const int style = cam->mCamStyle;
-    if (style < 0 || style >= cam->mCamParam.mStyleNum) {
-        return false;
-    }
-
-    return cam->mCamParam.Id(style) == 'TT01';
 }
 
 // Runs right before dCamera_c::bumpCheck(), i.e. at the same point the upstream patch sets the FOV.
@@ -124,16 +103,27 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     if (fov < kFovMin) fov = kFovMin;
     if (fov > kFovMax) fov = kFovMax;
 
-    // Shop views switch the slider off entirely: no write at all, so the camera keeps whatever FOV
-    // the game gives it, easing included. See the note at the top of the file for the two tests.
-    if (is_event_camera_running(cam) || is_talk_style(cam)) {
+    // The FOV the camera in charge just asked for, before we overwrite it. Run() sets this from
+    // the style's own engine a few instructions before it calls bumpCheck().
+    const float asked = static_cast<float>(cam->mViewCache.mFovy);
+
+    // A shop view (counter view, shopkeeper greeting) asks for a narrow FOV of its own. Anything
+    // that wants noticeably less than the slider value is owning that number: leave it alone.
+    //
+    // This is what keeps the slider out of shops without also keeping it out of the field: the
+    // event flags and the talk style a shop view uses are the same ones ordinary interiors,
+    // cutscenes and conversations use, so those tests switched the slider off everywhere.
+    const float slider = static_cast<float>(fov);
+    const float narrow = slider - kNarrowMargin;
+    if (asked > 0.0f && asked < narrow) {
         if (!g_shop_view_logged) {
             g_shop_view_logged = true;
             char msg[192];
             snprintf(msg, sizeof(msg),
-                     "FOV Slider: shop view (event cam %d, staff %d, style %d, style id %08x) - slider off",
-                     is_event_camera_running(cam) ? 1 : 0, cam->mEventData.mStaffIdx,
-                     cam->mCamStyle, static_cast<unsigned>(cam->mCamParam.Id(cam->mCamStyle)));
+                     "FOV Slider: camera owns its FOV (asked %.1f, slider %.1f, style %d, "
+                     "style id %08x) - slider off",
+                     static_cast<double>(asked), static_cast<double>(slider), cam->mCamStyle,
+                     static_cast<unsigned>(cam->mCamParam.Id(cam->mCamStyle)));
             svc_log->info(ctx, msg);
         }
         return HOOK_CONTINUE;
@@ -141,16 +131,11 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
 
     if (g_shop_view_logged) {
         g_shop_view_logged = false;
-        svc_log->info(ctx, "FOV Slider: out of the shop view - slider on again");
+        svc_log->info(ctx, "FOV Slider: back on the slider");
     }
 
-    const float seen = static_cast<float>(cam->mFovy);
-
-    // Gameplay eases toward our value, so it always sits inside the slider range. The title screen
-    // camera (~26 degrees) is far below it; leave such cameras alone.
-    if (seen < static_cast<float>(kFovMin) - 5.0f) {
-        return HOOK_CONTINUE;
-    }
+    // The title screen camera (~26 degrees) is far below the slider range for the same reason;
+    // the test above already covers it.
 
     // Don't touch the camera during scripted story cutscenes (JStudio demos). dDemo_c::getMode() is
     // 0 when no demo is active, so any other value means a cutscene is playing or ending. Ordinary
@@ -166,8 +151,11 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         return HOOK_CONTINUE;
     }
 
-    // Cutscenes and other scripted cameras keep their own FOV: leave it as the game set it.
-    if (is_scripted_camera(cam)) {
+    // Cutscenes and other scripted cameras keep their own FOV, but only while their camera script
+    // is actually running (mEventData.mStaffIdx >= 0). The bare "an event is playing" flag is also
+    // set in ordinary interiors and while talking to people, which is what took the slider out of
+    // the rest of the game.
+    if (is_scripted_camera(cam) && cam->mEventData.mStaffIdx >= 0) {
         return HOOK_CONTINUE;
     }
 
