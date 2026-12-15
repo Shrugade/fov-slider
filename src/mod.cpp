@@ -9,7 +9,17 @@
 // pre-hook bumpCheck and write ONLY mFovy (scaled). mViewCache.mFovy is never touched, so the
 // game's own easing keeps running exactly as in vanilla.
 //
-// Requires the `game` feature in CMakeLists.txt (FEATURES game fmt).
+// Build: this file needs the `game` feature. In CMakeLists.txt:
+//
+//     add_mod(fov_slider
+//             FEATURES game
+//             SOURCES  src/mod.cpp
+//             MOD_JSON mod.json
+//     )
+//
+// The `game` feature supplies the game ABI headers, the force-included global.h (which defines
+// DUSK_GAME_DATA), and on Windows the import library the hooks link against. Without it this file
+// links on Linux only, and only because Linux tolerates undefined symbols in a shared object.
 //
 // Exclusions (the slider writes nothing in these cases, so the game's own FOV is used):
 //   - SHOP ROOMS, for as long as you are inside them (see below),
@@ -46,7 +56,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>  // snprintf
-#include <cstring>
+#include <cstring>  // strncmp
 
 DEFINE_MOD();  // once, in exactly one translation unit
 IMPORT_SERVICE(LogService, svc_log);
@@ -68,8 +78,9 @@ constexpr int64_t kFovDefault = 60;  // the value that means "the game's own FOV
 constexpr float kHardMinFov = 10.0f;
 constexpr float kHardMaxFov = 150.0f;
 
-// Index of dCamera_c::talktoCamera in dCamera_c::engine_tbl (used only as a shop fallback).
-constexpr int kAlgorythmTalk = 3;
+// Algorythmn() value of dCamera_c::talktoCamera in dCamera_c::engine_tbl (shop fallback only).
+// This is the algorithm NUMBER the camera reports, not its index in engine_tbl.
+constexpr int kAlgorythmTalk = 14;
 
 using Clock = std::chrono::steady_clock;
 constexpr auto kShopHold = std::chrono::milliseconds(300);
@@ -139,6 +150,15 @@ bool is_scripted_camera(dCamera_c* cam) {
     return dComIfGp_evmng_cameraPlay() != 0 || cam->chkFlag(0x20000000);
 }
 
+// The camera style algorithm, or -1 when no style has been selected yet. mCurrentStyle is null
+// until dCamera_c::Run() sets it, and Algorythmn() dereferences it, so it must be checked first.
+int camera_algorithm(dCamera_c* cam) {
+    if (cam->mCamParam.mCurrentStyle == nullptr) {
+        return -1;
+    }
+    return cam->mCamParam.Algorythmn();
+}
+
 // Runs when a shop NPC starts up.
 HookAction on_shop_init_pre(ModContext* ctx, void* args, void*, void*) {
     auto* npc = mods::arg<dShopSystem_c*>(args, 0);
@@ -188,9 +208,8 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     }
 
     // Shops keep the game's own FOV: the whole shop room, plus the counter/browsing flow.
-    const int algorithm = cam->mCamParam.Algorythmn();
     const bool shop = in_shop_room() || shop_running() ||
-                      (!g_shop_hook_ok && algorithm == kAlgorythmTalk);
+                      (!g_shop_hook_ok && camera_algorithm(cam) == kAlgorythmTalk);
     if (shop) {
         if (!g_shop_view_logged) {
             g_shop_view_logged = true;
