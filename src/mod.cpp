@@ -9,6 +9,9 @@
 // interpolated by the game like any other camera value, and camera position/target are untouched,
 // so the camera keeps following Link exactly as in vanilla.
 //
+// Cutscenes and special camera modes set their own FOV on purpose, so we only override when the
+// camera is at the normal gameplay FOV (the vanilla default, or whatever we wrote last frame).
+//
 // Requires the `game` feature in CMakeLists.txt (FEATURES game fmt).
 
 #include "mods/service.hpp"
@@ -37,6 +40,7 @@ constexpr int64_t kFovMax = 90;
 constexpr int64_t kFovDefault = 60;
 
 ConfigVarHandle g_fov = 0;  // int, vertical FOV in degrees
+float g_lastWritten = 0.0f;  // the FOV this mod last wrote, so we recognise our own value
 
 // Runs right before dCamera_c::bumpCheck(), i.e. at the same point the upstream patch sets the FOV.
 HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void* /*userdata*/) {
@@ -50,8 +54,18 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     if (fov < kFovMin) fov = kFovMin;
     if (fov > kFovMax) fov = kFovMax;
 
+    // Leave cutscene / special-camera FOVs alone.
+    const float vanilla = static_cast<float>(kFovDefault);
+    const float cur = static_cast<float>(cam->mFovy);
+    const bool isNormal = (cur > vanilla - 0.5f && cur < vanilla + 0.5f) ||
+                          (cur > g_lastWritten - 0.01f && cur < g_lastWritten + 0.01f);
+    if (!isNormal) {
+        return HOOK_CONTINUE;
+    }
+
     cam->mFovy = static_cast<f32>(fov);
     cam->mViewCache.mFovy = static_cast<f32>(fov);
+    g_lastWritten = static_cast<float>(fov);
     return HOOK_CONTINUE;
 }
 
