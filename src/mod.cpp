@@ -65,6 +65,7 @@ IMPORT_SERVICE(UiService, svc_ui);
 DEFINE_HOOK(&dCamera_c::bumpCheck, CameraBumpCheck);
 DEFINE_HOOK(&dShopSystem_c::shop_process, ShopProcess);
 DEFINE_HOOK(&dShopSystem_c::initShopSystem, ShopInit);
+DEFINE_HOOK(&dCamera_c::Run, CameraRun);
 
 namespace {
 
@@ -120,6 +121,14 @@ int g_trace_mode = -99;
 int g_trace_staff = -99;
 int g_trace_demo = -99;
 bool g_trace_evcam = false;
+
+// Undo-scaling state. After we scale mFovy for rendering, mFovy would otherwise stay scaled until
+// the next frame, and the camera engines (which read mFovy while planning a shot, and which save it
+// when an event starts) would see our value instead of the game's. We remember what mFovy was before
+// scaling and what we wrote, and put the game's value back at the start of the next camera update.
+float g_pre_scale_fovy = 0.0f;
+float g_scaled_fovy = 0.0f;
+bool g_scale_pending = false;
 
 // True while a shop's flow ran within the last few frames.
 bool shop_running(uint32_t now) {
@@ -190,6 +199,22 @@ HookAction on_shop_process_pre(ModContext* ctx, void* args, void*, void*) {
     g_shop_seen_this_frame = true;
     auto* npc = mods::arg<dShopSystem_c*>(args, 0);
     mark_shop_room(ctx, static_cast<fopAc_ac_c*>(npc));
+    return HOOK_CONTINUE;
+}
+
+// Runs at the start of every dCamera_c::Run(): hand the game its own FOV back, so nothing in the
+// camera engines or the event save/restore code ever sees a value scaled by this mod.
+HookAction on_camera_run_pre(ModContext*, void* args, void*, void*) {
+    auto* cam = mods::arg<dCamera_c*>(args, 0);
+    if (cam != nullptr && g_scale_pending) {
+        g_scale_pending = false;
+        float diff = static_cast<float>(cam->mFovy) - g_scaled_fovy;
+        if (diff < 0.0f) diff = -diff;
+        // Only if mFovy still holds what we wrote (something else may have set it since).
+        if (diff < 1.0f) {
+            cam->mFovy = static_cast<f32>(g_pre_scale_fovy);
+        }
+    }
     return HOOK_CONTINUE;
 }
 
@@ -314,6 +339,9 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
                    (static_cast<float>(setting) / static_cast<float>(kFovDefault));
     if (scaled < kHardMinFov) scaled = kHardMinFov;
     if (scaled > kHardMaxFov) scaled = kHardMaxFov;
+    g_pre_scale_fovy = static_cast<float>(cam->mFovy);
+    g_scaled_fovy = scaled;
+    g_scale_pending = true;
     cam->mFovy = static_cast<f32>(scaled);
 
     return HOOK_CONTINUE;
@@ -373,6 +401,12 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         svc_log->warn(mod_ctx,
                       "FOV Slider: could not hook dShopSystem_c::shop_process; "
                       "shop rooms are still detected, the counter flow is not");
+    }
+    g_scale_pending = false;
+    if (mods::hook::add_pre<CameraRun>(on_camera_run_pre) != MOD_OK) {
+        svc_log->warn(mod_ctx,
+                      "FOV Slider: could not hook dCamera_c::Run; "
+                      "the game may briefly see the scaled FOV at the start of events");
     }
     if (mods::hook::add_pre<ShopInit>(on_shop_init_pre) != MOD_OK) {
         svc_log->warn(mod_ctx,
