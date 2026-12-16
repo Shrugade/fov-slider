@@ -53,7 +53,6 @@
 #include "f_op/f_op_actor_mng.h"  // fopAcM_GetProfName, fopAcM_GetRoomNo
 #include "f_pc/f_pc_name.h"  // fpcNm_NPC_RAFREL_e
 
-#include <chrono>
 #include <cstdint>
 #include <cstdio>  // snprintf
 #include <cstring>  // strncmp
@@ -82,16 +81,25 @@ constexpr float kHardMaxFov = 150.0f;
 // This is the algorithm NUMBER the camera reports, not its index in engine_tbl.
 constexpr int kAlgorythmTalk = 14;
 
-using Clock = std::chrono::steady_clock;
-constexpr auto kShopHold = std::chrono::milliseconds(300);
+// The shop hold is counted in frames, not milliseconds, so this file does not include <chrono>.
+// MSVC 14.52 fails to compile <chrono> at all (its tzdb_list instantiates
+// forward_list<tzdb>, whose clear() calls std::exchange(head, nullptr) with nullptr
+// decaying to int). Counting frames avoids that header entirely, and the hold only has to
+// bridge the frame or two where shop_process stops before the shop camera comes down.
+constexpr uint32_t kShopHoldFrames = 20;
 
 ConfigVarHandle g_fov = 0;  // int, 45..90, 60 = game default
 
-// Shop flow (counter / browsing) timing.
-Clock::time_point g_shop_last_seen{};
+// Shop flow (counter / browsing) timing, in camera frames (dCamera_c::mFrameCounter
+// advances once per Run(), i.e. once per frame).
+uint32_t g_shop_last_seen = 0;
 bool g_shop_ever_seen = false;
 bool g_shop_hook_ok = false;
 bool g_shop_view_logged = false;
+
+// Set by the shop_process hook, consumed by the next bumpCheck so the frame stamp comes from
+// dCamera_c::mFrameCounter rather than a wall clock.
+bool g_shop_seen_this_frame = false;
 
 // The interior room that a shop NPC lives in.
 struct ShopRoom {
@@ -105,8 +113,9 @@ ShopRoom g_shop_room = {{0}, -1, false};
 char g_last_stage[16] = {0};
 int g_last_room = -2;
 
-bool shop_running() {
-    return g_shop_ever_seen && (Clock::now() - g_shop_last_seen) < kShopHold;
+// True while a shop's flow ran within the last few frames.
+bool shop_running(uint32_t now) {
+    return g_shop_ever_seen && now - g_shop_last_seen < kShopHoldFrames;
 }
 
 // Remember the room a shop NPC is in. Only interior stages are remembered.
@@ -168,8 +177,9 @@ HookAction on_shop_init_pre(ModContext* ctx, void* args, void*, void*) {
 
 // Runs every frame while a shop's message flow is executing.
 HookAction on_shop_process_pre(ModContext* ctx, void* args, void*, void*) {
-    g_shop_last_seen = Clock::now();
+    // The frame stamp is taken from the camera in bumpCheck; here we only note that the flow ran.
     g_shop_ever_seen = true;
+    g_shop_seen_this_frame = true;
     auto* npc = mods::arg<dShopSystem_c*>(args, 0);
     mark_shop_room(ctx, static_cast<fopAc_ac_c*>(npc));
     return HOOK_CONTINUE;
@@ -208,7 +218,13 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     }
 
     // Shops keep the game's own FOV: the whole shop room, plus the counter/browsing flow.
-    const bool shop = in_shop_room() || shop_running() ||
+    // The flow's frame stamp is refreshed here, where the camera's frame counter is available.
+    const uint32_t frame = cam->mFrameCounter;
+    if (g_shop_seen_this_frame) {
+        g_shop_seen_this_frame = false;
+        g_shop_last_seen = frame;
+    }
+    const bool shop = in_shop_room() || shop_running(frame) ||
                       (!g_shop_hook_ok && camera_algorithm(cam) == kAlgorythmTalk);
     if (shop) {
         if (!g_shop_view_logged) {
