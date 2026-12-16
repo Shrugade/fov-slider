@@ -23,7 +23,9 @@
 //
 // Exclusions (the slider writes nothing in these cases, so the game's own FOV is used):
 //   - SHOP ROOMS, for as long as you are inside them (see below),
-//   - a shop's counter/browsing flow (dShopSystem_c::shop_process, 300 ms hold),
+//   - a shop's counter/browsing flow (dShopSystem_c::shop_process, 20 frame hold),
+//   - CONVERSATIONS: the talk camera (dCamera_c::talktoCamera) places the camera for its own FOV,
+//     so changing the FOV afterwards breaks its framing (e.g. Link's head filling the screen),
 //   - JStudio cutscenes (dDemo_c::getMode() != 0),
 //   - events involving Auru,
 //   - scripted event cameras while their camera script runs.
@@ -34,9 +36,6 @@
 // not switch the slider off for a whole village. While the current stage and room match, the game's
 // own camera is left completely alone, from the first frame of entering to the last frame of
 // leaving. shop_process also marks the room, in case initShopSystem ran before we looked.
-//
-// Fallback: if the shop_process hook cannot be installed we treat the talk camera (algorithm 3 in
-// dCamera_c::engine_tbl) as a shop view.
 
 #include "mods/service.hpp"
 #include "mods/svc/config.h"
@@ -77,9 +76,10 @@ constexpr int64_t kFovDefault = 60;  // the value that means "the game's own FOV
 constexpr float kHardMinFov = 10.0f;
 constexpr float kHardMaxFov = 150.0f;
 
-// Algorythmn() value of dCamera_c::talktoCamera in dCamera_c::engine_tbl (shop fallback only).
-// This is the algorithm NUMBER the camera reports, not its index in engine_tbl.
-constexpr int kAlgorythmTalk = 14;
+// Algorythmn() value of dCamera_c::talktoCamera. dCamera_c::Run() calls
+// engine_tbl[mCamParam.Algorythmn(style)] directly, so the number IS the index into engine_tbl:
+//   0 letCamera, 1 chaseCamera, 2 lockonCamera, 3 talktoCamera, 4 subjectCamera, ...
+constexpr int kAlgorythmTalk = 3;
 
 // The shop hold is counted in frames, not milliseconds, so this file does not include <chrono>.
 // MSVC 14.52 fails to compile <chrono> at all (its tzdb_list instantiates
@@ -96,6 +96,7 @@ uint32_t g_shop_last_seen = 0;
 bool g_shop_ever_seen = false;
 bool g_shop_hook_ok = false;
 bool g_shop_view_logged = false;
+bool g_talk_view_logged = false;
 
 // Set by the shop_process hook, consumed by the next bumpCheck so the frame stamp comes from
 // dCamera_c::mFrameCounter rather than a wall clock.
@@ -224,8 +225,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         g_shop_seen_this_frame = false;
         g_shop_last_seen = frame;
     }
-    const bool shop = in_shop_room() || shop_running(frame) ||
-                      (!g_shop_hook_ok && camera_algorithm(cam) == kAlgorythmTalk);
+    const bool shop = in_shop_room() || shop_running(frame);
     if (shop) {
         if (!g_shop_view_logged) {
             g_shop_view_logged = true;
@@ -241,6 +241,22 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         g_shop_view_logged = false;
         svc_log->info(ctx, "FOV Slider: left the shop, slider on");
     }
+
+    // Conversations: the talk camera frames the speakers for its own FOV (it fits both actors in
+    // view using that FOV), so the slider must not change the FOV underneath it.
+    const int algorithm = camera_algorithm(cam);
+    if (algorithm == kAlgorythmTalk) {
+        if (!g_talk_view_logged) {
+            g_talk_view_logged = true;
+            char msg[112];
+            snprintf(msg, sizeof(msg),
+                     "FOV Slider: talk camera (algorithm %d), game FOV %.1f - slider off",
+                     algorithm, static_cast<double>(cam->mViewCache.mFovy));
+            svc_log->info(ctx, msg);
+        }
+        return HOOK_CONTINUE;
+    }
+    g_talk_view_logged = false;
 
     // Scripted story cutscenes (JStudio demos): dDemo_c::getMode() is 0 when none is active.
     if (dDemo_c::getMode() != 0) {
@@ -278,7 +294,8 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     fov.label = "Field of View";
     fov.help_rml =
         "45 to 90. 60 is the game's own field of view. Lower zooms in, higher zooms out, "
-        "scaled from whatever the game uses in each room. Shops always use the game's view.";
+        "scaled from whatever the game uses in each room. Shops and conversations always use "
+        "the game's view.";
     fov.binding = UI_BINDING_CONFIG_VAR;
     fov.config_var = g_fov;
     fov.min = kFovMin;
@@ -322,7 +339,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     if (!g_shop_hook_ok) {
         svc_log->warn(mod_ctx,
                       "FOV Slider: could not hook dShopSystem_c::shop_process; "
-                      "using the talk camera as the shop check");
+                      "shop rooms are still detected, the counter flow is not");
     }
     if (mods::hook::add_pre<ShopInit>(on_shop_init_pre) != MOD_OK) {
         svc_log->warn(mod_ctx,
