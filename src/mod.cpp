@@ -85,8 +85,8 @@ constexpr float kHardMinFov = 10.0f;
 constexpr float kHardMaxFov = 150.0f;
 
 // How much of the remaining distance to the target multiplier is covered per camera update.
-// 0.12 per update is roughly half a second to settle at the game's 30 updates per second.
-constexpr float kEase = 0.12f;
+// 0.2 per update is roughly a third of a second to settle at the game's 30 updates per second.
+constexpr float kEase = 0.2f;
 
 // Below this distance from 1.0 the multiplier counts as "off" and nothing is written.
 constexpr float kScaleEpsilon = 0.002f;
