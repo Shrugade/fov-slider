@@ -7,7 +7,14 @@
 // bumpCheck(). mViewCache.mFovy is the game's own FOV state (the camera engines ease it toward
 // their target every frame); mFovy is the copy that gets stored on the camera and rendered. We
 // pre-hook bumpCheck and write ONLY mFovy (scaled). mViewCache.mFovy is never touched, so the
-// game's own easing keeps running exactly as in vanilla.
+// game's own easing keeps running exactly as in vanilla. A pre-hook on Run() hands the game its own
+// mFovy back at the start of every camera update, so the camera engines and the event save/restore
+// code never see a scaled value.
+//
+// Smooth transitions: the multiplier itself is eased toward its target a little every frame
+// (kEase), instead of being switched. Entering a conversation, event or cutscene eases the
+// multiplier to 1 (the game's own FOV); leaving eases it back to the slider value. Shop rooms and
+// scene changes snap, so a shop is never zoomed out even for a moment.
 //
 // Build: this file needs the `game` feature. In CMakeLists.txt:
 //
@@ -21,11 +28,11 @@
 // DUSK_GAME_DATA), and on Windows the import library the hooks link against. Without it this file
 // links on Linux only, and only because Linux tolerates undefined symbols in a shared object.
 //
-// Exclusions (the slider writes nothing in these cases, so the game's own FOV is used):
+// Where the multiplier goes to 1 (the game's own FOV is used):
 //   - SHOP ROOMS, for as long as you are inside them (see below),
 //   - a shop's counter/browsing flow (dShopSystem_c::shop_process, 20 frame hold),
 //   - CONVERSATIONS: the talk camera (dCamera_c::talktoCamera) places the camera for its own FOV,
-//     so changing the FOV afterwards breaks its framing (e.g. Link's head filling the screen),
+//     so changing the FOV afterwards breaks its framing,
 //   - JStudio cutscenes (dDemo_c::getMode() != 0),
 //   - events involving Auru,
 //   - scripted event cameras while their camera script runs.
@@ -77,6 +84,13 @@ constexpr int64_t kFovDefault = 60;  // the value that means "the game's own FOV
 constexpr float kHardMinFov = 10.0f;
 constexpr float kHardMaxFov = 150.0f;
 
+// How much of the remaining distance to the target multiplier is covered per camera update.
+// 0.12 per update is roughly half a second to settle at the game's 30 updates per second.
+constexpr float kEase = 0.12f;
+
+// Below this distance from 1.0 the multiplier counts as "off" and nothing is written.
+constexpr float kScaleEpsilon = 0.002f;
+
 // Algorythmn() value of dCamera_c::talktoCamera. dCamera_c::Run() calls
 // engine_tbl[mCamParam.Algorythmn(style)] directly, so the number IS the index into engine_tbl:
 //   0 letCamera, 1 chaseCamera, 2 lockonCamera, 3 talktoCamera, 4 subjectCamera, ...
@@ -90,6 +104,9 @@ constexpr int kAlgorythmTalk = 3;
 constexpr uint32_t kShopHoldFrames = 20;
 
 ConfigVarHandle g_fov = 0;  // int, 45..90, 60 = game default
+
+// The multiplier currently applied to the game's FOV (1.0 = the game's own).
+float g_scale = 1.0f;
 
 // Shop flow (counter / browsing) timing, in camera frames (dCamera_c::mFrameCounter
 // advances once per Run(), i.e. once per frame).
@@ -185,6 +202,8 @@ int camera_algorithm(dCamera_c* cam) {
     return cam->mCamParam.Algorythmn();
 }
 
+float abs_f(float v) { return v < 0.0f ? -v : v; }
+
 // Runs when a shop NPC starts up.
 HookAction on_shop_init_pre(ModContext* ctx, void* args, void*, void*) {
     auto* npc = mods::arg<dShopSystem_c*>(args, 0);
@@ -208,10 +227,8 @@ HookAction on_camera_run_pre(ModContext*, void* args, void*, void*) {
     auto* cam = mods::arg<dCamera_c*>(args, 0);
     if (cam != nullptr && g_scale_pending) {
         g_scale_pending = false;
-        float diff = static_cast<float>(cam->mFovy) - g_scaled_fovy;
-        if (diff < 0.0f) diff = -diff;
         // Only if mFovy still holds what we wrote (something else may have set it since).
-        if (diff < 1.0f) {
+        if (abs_f(static_cast<float>(cam->mFovy) - g_scaled_fovy) < 1.0f) {
             cam->mFovy = static_cast<f32>(g_pre_scale_fovy);
         }
     }
@@ -226,6 +243,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     }
 
     // One log line per scene change, so a shop that is not detected can be identified from the log.
+    bool scene_changed = false;
     {
         const char* stage = dComIfGp_getStartStageName();
         const int room = static_cast<int>(dComIfGp_roomControl_getStayNo());
@@ -233,6 +251,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
             (room != g_last_room || strncmp(stage, g_last_stage, sizeof(g_last_stage)) != 0)) {
             snprintf(g_last_stage, sizeof(g_last_stage), "%s", stage);
             g_last_room = room;
+            scene_changed = true;
             char msg[112];
             snprintf(msg, sizeof(msg), "FOV Slider: scene %s room %d (shop room: %s)", stage, room,
                      in_shop_room() ? "yes" : "no");
@@ -240,27 +259,28 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         }
     }
 
+    const int algorithm = camera_algorithm(cam);
+    const bool scripted = is_scripted_camera(cam);
+    const int staff = static_cast<int>(cam->mEventData.mStaffIdx);
+    const int demo = static_cast<int>(dDemo_c::getMode());
+
     // Trace: one log line whenever the camera in charge changes, even with the slider at 60.
     {
-        const int algo = camera_algorithm(cam);
         const int mode = static_cast<int>(cam->Mode());
-        const int staff = static_cast<int>(cam->mEventData.mStaffIdx);
-        const int demo = static_cast<int>(dDemo_c::getMode());
-        const bool evcam = is_scripted_camera(cam);
-        if (algo != g_trace_algorithm || mode != g_trace_mode || staff != g_trace_staff ||
-            demo != g_trace_demo || evcam != g_trace_evcam) {
-            g_trace_algorithm = algo;
+        if (algorithm != g_trace_algorithm || mode != g_trace_mode || staff != g_trace_staff ||
+            demo != g_trace_demo || scripted != g_trace_evcam) {
+            g_trace_algorithm = algorithm;
             g_trace_mode = mode;
             g_trace_staff = staff;
             g_trace_demo = demo;
-            g_trace_evcam = evcam;
+            g_trace_evcam = scripted;
             int64_t shown = 0;
             svc_config->get_int(ctx, g_fov, &shown);
             char msg[176];
             snprintf(msg, sizeof(msg),
                      "FOV Slider: camera algorithm %d, mode %d, event camera %d (staff %d), "
                      "demo %d, game FOV %.1f, slider %d",
-                     algo, mode, evcam ? 1 : 0, staff, demo,
+                     algorithm, mode, scripted ? 1 : 0, staff, demo,
                      static_cast<double>(cam->mViewCache.mFovy), static_cast<int>(shown));
             svc_log->info(ctx, msg);
         }
@@ -271,20 +291,21 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     if (setting < kFovMin) setting = kFovMin;
     if (setting > kFovMax) setting = kFovMax;
 
-    // At the default there is nothing to do: the game's FOV is used untouched.
-    if (setting == kFovDefault) {
-        return HOOK_CONTINUE;
-    }
+    // The multiplier the slider asks for when nothing excludes it.
+    float target = static_cast<float>(setting) / static_cast<float>(kFovDefault);
+    bool snap = false;  // true: jump to the target instead of easing
 
-    // Shops keep the game's own FOV: the whole shop room, plus the counter/browsing flow.
     // The flow's frame stamp is refreshed here, where the camera's frame counter is available.
     const uint32_t frame = cam->mFrameCounter;
     if (g_shop_seen_this_frame) {
         g_shop_seen_this_frame = false;
         g_shop_last_seen = frame;
     }
-    const bool shop = in_shop_room() || shop_running(frame);
-    if (shop) {
+
+    if (in_shop_room() || shop_running(frame)) {
+        // Shops keep the game's own FOV, immediately and for as long as you are in them.
+        target = 1.0f;
+        snap = true;
         if (!g_shop_view_logged) {
             g_shop_view_logged = true;
             char msg[128];
@@ -293,50 +314,64 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
                      static_cast<double>(cam->mViewCache.mFovy));
             svc_log->info(ctx, msg);
         }
-        return HOOK_CONTINUE;
-    }
-    if (g_shop_view_logged) {
-        g_shop_view_logged = false;
-        svc_log->info(ctx, "FOV Slider: left the shop, slider on");
-    }
-
-    // Conversations: the talk camera frames the speakers for its own FOV (it fits both actors in
-    // view using that FOV), so the slider must not change the FOV underneath it.
-    const int algorithm = camera_algorithm(cam);
-    if (algorithm == kAlgorythmTalk) {
-        if (!g_talk_view_logged) {
-            g_talk_view_logged = true;
-            char msg[112];
-            snprintf(msg, sizeof(msg),
-                     "FOV Slider: talk camera (algorithm %d), game FOV %.1f - slider off",
-                     algorithm, static_cast<double>(cam->mViewCache.mFovy));
-            svc_log->info(ctx, msg);
+    } else {
+        if (g_shop_view_logged) {
+            g_shop_view_logged = false;
+            svc_log->info(ctx, "FOV Slider: left the shop, slider on");
         }
-        return HOOK_CONTINUE;
-    }
-    g_talk_view_logged = false;
 
-    // Scripted story cutscenes (JStudio demos): dDemo_c::getMode() is 0 when none is active.
-    if (dDemo_c::getMode() != 0) {
-        return HOOK_CONTINUE;
+        if (algorithm == kAlgorythmTalk) {
+            // Conversations: the talk camera frames the speakers for its own FOV.
+            target = 1.0f;
+            if (!g_talk_view_logged) {
+                g_talk_view_logged = true;
+                char msg[112];
+                snprintf(msg, sizeof(msg),
+                         "FOV Slider: talk camera (algorithm %d), game FOV %.1f - easing to game FOV",
+                         algorithm, static_cast<double>(cam->mViewCache.mFovy));
+                svc_log->info(ctx, msg);
+            }
+        } else {
+            g_talk_view_logged = false;
+
+            if (demo != 0) {
+                // Scripted story cutscenes (JStudio demos): 0 when none is active.
+                target = 1.0f;
+            } else if (dComIfGp_event_runCheck() &&
+                       (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
+                        is_auru(dComIfGp_event_getTalkPartner()) ||
+                        is_auru(dComIfGp_event_getItemPartner()))) {
+                // Events involving Auru.
+                target = 1.0f;
+            } else if (scripted && staff >= 0) {
+                // Scripted event cameras, only while their camera script is running.
+                target = 1.0f;
+            }
+        }
     }
 
-    // Events involving Auru.
-    if (dComIfGp_event_runCheck() &&
-        (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
-         is_auru(dComIfGp_event_getTalkPartner()) || is_auru(dComIfGp_event_getItemPartner()))) {
-        return HOOK_CONTINUE;
+    // A new scene starts from where the game wants it, with no visible slide.
+    if (scene_changed) {
+        snap = true;
     }
 
-    // Scripted event cameras keep their own FOV, but only while their camera script is running.
-    if (is_scripted_camera(cam) && cam->mEventData.mStaffIdx >= 0) {
+    if (snap) {
+        g_scale = target;
+    } else {
+        g_scale += (target - g_scale) * kEase;
+        if (abs_f(target - g_scale) < kScaleEpsilon) {
+            g_scale = target;
+        }
+    }
+
+    // Multiplier is 1: the game's FOV is used untouched, nothing to write.
+    if (abs_f(g_scale - 1.0f) < kScaleEpsilon) {
         return HOOK_CONTINUE;
     }
 
     // Scale the game's own FOV. Write ONLY mFovy: mViewCache.mFovy is the game's easing state and
     // must stay the game's.
-    float scaled = static_cast<float>(cam->mViewCache.mFovy) *
-                   (static_cast<float>(setting) / static_cast<float>(kFovDefault));
+    float scaled = static_cast<float>(cam->mViewCache.mFovy) * g_scale;
     if (scaled < kHardMinFov) scaled = kHardMinFov;
     if (scaled > kHardMaxFov) scaled = kHardMaxFov;
     g_pre_scale_fovy = static_cast<float>(cam->mFovy);
@@ -355,8 +390,8 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     fov.label = "Field of View";
     fov.help_rml =
         "45 to 90. 60 is the game's own field of view. Lower zooms in, higher zooms out, "
-        "scaled from whatever the game uses in each room. Shops and conversations always use "
-        "the game's view.";
+        "scaled from whatever the game uses in each room. Shops and conversations use the "
+        "game's view.";
     fov.binding = UI_BINDING_CONFIG_VAR;
     fov.config_var = g_fov;
     fov.min = kFovMin;
@@ -393,20 +428,21 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
             error, result, "failed to hook dCamera_c::bumpCheck (Dusklight version mismatch?)");
     }
 
-    // The shop hooks are optional: each one that fails is reported and the others still work.
+    // The other hooks are optional: each one that fails is reported and the rest still work.
+    g_scale = 1.0f;
+    g_scale_pending = false;
     g_shop_ever_seen = false;
     g_shop_room.valid = false;
+    if (mods::hook::add_pre<CameraRun>(on_camera_run_pre) != MOD_OK) {
+        svc_log->warn(mod_ctx,
+                      "FOV Slider: could not hook dCamera_c::Run; "
+                      "the game may briefly see the scaled FOV at the start of events");
+    }
     g_shop_hook_ok = mods::hook::add_pre<ShopProcess>(on_shop_process_pre) == MOD_OK;
     if (!g_shop_hook_ok) {
         svc_log->warn(mod_ctx,
                       "FOV Slider: could not hook dShopSystem_c::shop_process; "
                       "shop rooms are still detected, the counter flow is not");
-    }
-    g_scale_pending = false;
-    if (mods::hook::add_pre<CameraRun>(on_camera_run_pre) != MOD_OK) {
-        svc_log->warn(mod_ctx,
-                      "FOV Slider: could not hook dCamera_c::Run; "
-                      "the game may briefly see the scaled FOV at the start of events");
     }
     if (mods::hook::add_pre<ShopInit>(on_shop_init_pre) != MOD_OK) {
         svc_log->warn(mod_ctx,
