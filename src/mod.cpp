@@ -114,6 +114,13 @@ ShopRoom g_shop_room = {{0}, -1, false};
 char g_last_stage[16] = {0};
 int g_last_room = -2;
 
+// Camera state trace: logged whenever it changes, whatever the slider is set to.
+int g_trace_algorithm = -99;
+int g_trace_mode = -99;
+int g_trace_staff = -99;
+int g_trace_demo = -99;
+bool g_trace_evcam = false;
+
 // True while a shop's flow ran within the last few frames.
 bool shop_running(uint32_t now) {
     return g_shop_ever_seen && now - g_shop_last_seen < kShopHoldFrames;
@@ -204,6 +211,32 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
             char msg[112];
             snprintf(msg, sizeof(msg), "FOV Slider: scene %s room %d (shop room: %s)", stage, room,
                      in_shop_room() ? "yes" : "no");
+            svc_log->info(ctx, msg);
+        }
+    }
+
+    // Trace: one log line whenever the camera in charge changes, even with the slider at 60.
+    {
+        const int algo = camera_algorithm(cam);
+        const int mode = static_cast<int>(cam->Mode());
+        const int staff = static_cast<int>(cam->mEventData.mStaffIdx);
+        const int demo = static_cast<int>(dDemo_c::getMode());
+        const bool evcam = is_scripted_camera(cam);
+        if (algo != g_trace_algorithm || mode != g_trace_mode || staff != g_trace_staff ||
+            demo != g_trace_demo || evcam != g_trace_evcam) {
+            g_trace_algorithm = algo;
+            g_trace_mode = mode;
+            g_trace_staff = staff;
+            g_trace_demo = demo;
+            g_trace_evcam = evcam;
+            int64_t shown = 0;
+            svc_config->get_int(ctx, g_fov, &shown);
+            char msg[176];
+            snprintf(msg, sizeof(msg),
+                     "FOV Slider: camera algorithm %d, mode %d, event camera %d (staff %d), "
+                     "demo %d, game FOV %.1f, slider %d",
+                     algo, mode, evcam ? 1 : 0, staff, demo,
+                     static_cast<double>(cam->mViewCache.mFovy), static_cast<int>(shown));
             svc_log->info(ctx, msg);
         }
     }
