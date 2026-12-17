@@ -240,12 +240,12 @@ HookAction on_camera_run_pre(ModContext*, void* args, void*, void*) {
 // value the bumpCheck hook wrote. Put the scaled value back so the FOV does not snap to the
 // game's own for a moment when an event ends. g_scale_pending is still true here (it is cleared by
 // the next frame's pre-hook), so the undo bookkeeping is left alone.
-HookAction on_camera_run_post(ModContext*, void* args, void*, void*) {
+// Post-hooks return void (HookPostFn), not HookAction: there is no flow to stop after the fact.
+void on_camera_run_post(ModContext*, void* args, void*, void*) {
     auto* cam = mods::arg<dCamera_c*>(args, 0);
     if (cam != nullptr && g_scale_pending) {
         cam->mFovy = static_cast<f32>(g_scaled_fovy);
     }
-    return HOOK_CONTINUE;
 }
 
 // Runs right before dCamera_c::bumpCheck(), i.e. right after `mFovy = mViewCache.mFovy`.
