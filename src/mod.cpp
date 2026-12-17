@@ -235,6 +235,19 @@ HookAction on_camera_run_pre(ModContext*, void* args, void*, void*) {
     return HOOK_CONTINUE;
 }
 
+// Runs at the end of every dCamera_c::Run(). Run() calls runEventRecoveryTrans() after bumpCheck,
+// and that blends mFovy toward the FOV saved before an event for a few frames, overwriting the
+// value the bumpCheck hook wrote. Put the scaled value back so the FOV does not snap to the
+// game's own for a moment when an event ends. g_scale_pending is still true here (it is cleared by
+// the next frame's pre-hook), so the undo bookkeeping is left alone.
+HookAction on_camera_run_post(ModContext*, void* args, void*, void*) {
+    auto* cam = mods::arg<dCamera_c*>(args, 0);
+    if (cam != nullptr && g_scale_pending) {
+        cam->mFovy = static_cast<f32>(g_scaled_fovy);
+    }
+    return HOOK_CONTINUE;
+}
+
 // Runs right before dCamera_c::bumpCheck(), i.e. right after `mFovy = mViewCache.mFovy`.
 HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void* /*userdata*/) {
     auto* cam = mods::arg<dCamera_c*>(args, 0);  // arg 0 is `this`
@@ -435,8 +448,13 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     g_shop_room.valid = false;
     if (mods::hook::add_pre<CameraRun>(on_camera_run_pre) != MOD_OK) {
         svc_log->warn(mod_ctx,
-                      "FOV Slider: could not hook dCamera_c::Run; "
-                      "the game may briefly see the scaled FOV at the start of events");
+                      "FOV Slider: could not hook dCamera_c::Run; the FOV may jump briefly after "
+                      "an event");
+    }
+    if (mods::hook::add_post<CameraRun>(on_camera_run_post) != MOD_OK) {
+        svc_log->warn(mod_ctx,
+                      "FOV Slider: could not post-hook dCamera_c::Run; the FOV may snap back for "
+                      "a moment after an event");
     }
     g_shop_hook_ok = mods::hook::add_pre<ShopProcess>(on_shop_process_pre) == MOD_OK;
     if (!g_shop_hook_ok) {
