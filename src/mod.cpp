@@ -14,7 +14,12 @@
 // Smooth transitions: the multiplier itself is eased toward its target a little every frame
 // (kEase), instead of being switched. Entering a conversation, event or cutscene eases the
 // multiplier to 1 (the game's own FOV); leaving eases it back to the slider value. Shop rooms and
-// scene changes snap, so a shop is never zoomed out even for a moment.
+// new stages snap, so a shop is never zoomed out even for a moment.
+//
+// Brief exclusions are ignored: events, cutscene flags and similar states flicker on for a few
+// frames in dungeons, boss fights and the desert. Dropping to the game's FOV for a handful of
+// frames and coming back looks like a snap-back and a second zoom-out, so those reasons only count
+// once they have held for kExcludeDebounceFrames. Shops and the talk camera count at once.
 //
 // Build: this file needs the `game` feature. In CMakeLists.txt:
 //
@@ -91,6 +96,10 @@ constexpr float kEase = 0.3f;
 // Below this distance from 1.0 the multiplier counts as "off" and nothing is written.
 constexpr float kScaleEpsilon = 0.002f;
 
+// A cutscene/event/Auru exclusion must hold this many camera updates before it takes effect.
+// 6 updates is about a fifth of a second at 30 updates per second.
+constexpr uint32_t kExcludeDebounceFrames = 6;
+
 // Algorythmn() value of dCamera_c::talktoCamera. dCamera_c::Run() calls
 // engine_tbl[mCamParam.Algorythmn(style)] directly, so the number IS the index into engine_tbl:
 //   0 letCamera, 1 chaseCamera, 2 lockonCamera, 3 talktoCamera, 4 subjectCamera, ...
@@ -103,18 +112,38 @@ constexpr int kAlgorythmTalk = 3;
 // bridge the frame or two where shop_process stops before the shop camera comes down.
 constexpr uint32_t kShopHoldFrames = 20;
 
+// Why the game's own FOV is wanted on a given frame.
+enum class Excl { None, Shop, Talk, Demo, Auru, Scripted };
+
+const char* excl_name(Excl e) {
+    switch (e) {
+    case Excl::Shop: return "shop";
+    case Excl::Talk: return "talk camera";
+    case Excl::Demo: return "cutscene (demo)";
+    case Excl::Auru: return "Auru event";
+    case Excl::Scripted: return "scripted event camera";
+    default: return "none";
+    }
+}
+
 ConfigVarHandle g_fov = 0;  // int, 45..90, 60 = game default
 
 // The multiplier currently applied to the game's FOV (1.0 = the game's own).
 float g_scale = 1.0f;
+
+// Exclusion tracking: the reason seen on the last frame, how many frames in a row it has held, and
+// whether it is currently in effect.
+Excl g_excl_reason = Excl::None;
+uint32_t g_excl_frames = 0;
+bool g_excl_active = false;
+Excl g_excl_active_reason = Excl::None;
+uint32_t g_excl_active_frames = 0;
 
 // Shop flow (counter / browsing) timing, in camera frames (dCamera_c::mFrameCounter
 // advances once per Run(), i.e. once per frame).
 uint32_t g_shop_last_seen = 0;
 bool g_shop_ever_seen = false;
 bool g_shop_hook_ok = false;
-bool g_shop_view_logged = false;
-bool g_talk_view_logged = false;
 
 // Set by the shop_process hook, consumed by the next bumpCheck so the frame stamp comes from
 // dCamera_c::mFrameCounter rather than a wall clock.
@@ -256,19 +285,23 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     }
 
     // One log line per scene change, so a shop that is not detected can be identified from the log.
-    bool scene_changed = false;
+    // stage_changed is only true for a different STAGE: rooms change constantly inside dungeons and
+    // the desert, and those must not snap the multiplier.
+    bool stage_changed = false;
     {
         const char* stage = dComIfGp_getStartStageName();
         const int room = static_cast<int>(dComIfGp_roomControl_getStayNo());
-        if (stage != nullptr &&
-            (room != g_last_room || strncmp(stage, g_last_stage, sizeof(g_last_stage)) != 0)) {
-            snprintf(g_last_stage, sizeof(g_last_stage), "%s", stage);
-            g_last_room = room;
-            scene_changed = true;
-            char msg[112];
-            snprintf(msg, sizeof(msg), "FOV Slider: scene %s room %d (shop room: %s)", stage, room,
-                     in_shop_room() ? "yes" : "no");
-            svc_log->info(ctx, msg);
+        if (stage != nullptr) {
+            const bool stage_differs = strncmp(stage, g_last_stage, sizeof(g_last_stage)) != 0;
+            if (room != g_last_room || stage_differs) {
+                snprintf(g_last_stage, sizeof(g_last_stage), "%s", stage);
+                g_last_room = room;
+                stage_changed = stage_differs;
+                char msg[112];
+                snprintf(msg, sizeof(msg), "FOV Slider: scene %s room %d (shop room: %s)", stage,
+                         room, in_shop_room() ? "yes" : "no");
+                svc_log->info(ctx, msg);
+            }
         }
     }
 
@@ -305,8 +338,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     if (setting > kFovMax) setting = kFovMax;
 
     // The multiplier the slider asks for when nothing excludes it.
-    float target = static_cast<float>(setting) / static_cast<float>(kFovDefault);
-    bool snap = false;  // true: jump to the target instead of easing
+    const float want = static_cast<float>(setting) / static_cast<float>(kFovDefault);
 
     // The flow's frame stamp is refreshed here, where the camera's frame counter is available.
     const uint32_t frame = cam->mFrameCounter;
@@ -315,58 +347,71 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         g_shop_last_seen = frame;
     }
 
+    // Which reason, if any, wants the game's own FOV on this frame.
+    Excl reason = Excl::None;
     if (in_shop_room() || shop_running(frame)) {
-        // Shops keep the game's own FOV, immediately and for as long as you are in them.
-        target = 1.0f;
-        snap = true;
-        if (!g_shop_view_logged) {
-            g_shop_view_logged = true;
-            char msg[128];
-            snprintf(msg, sizeof(msg), "FOV Slider: shop (%s), game FOV %.1f - slider off",
-                     in_shop_room() ? "shop room" : "shop flow",
-                     static_cast<double>(cam->mViewCache.mFovy));
-            svc_log->info(ctx, msg);
+        reason = Excl::Shop;
+    } else if (algorithm == kAlgorythmTalk) {
+        reason = Excl::Talk;
+    } else if (demo != 0) {
+        reason = Excl::Demo;
+    } else if (dComIfGp_event_runCheck() &&
+               (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
+                is_auru(dComIfGp_event_getTalkPartner()) ||
+                is_auru(dComIfGp_event_getItemPartner()))) {
+        reason = Excl::Auru;
+    } else if (scripted && staff >= 0) {
+        reason = Excl::Scripted;
+    }
+
+    // How many frames in a row this reason has held. A reason that ended before it counted is
+    // logged, so short flickers that would have caused a dip can be seen in the log.
+    if (reason == g_excl_reason) {
+        if (g_excl_frames < 1000000u) {
+            ++g_excl_frames;
         }
     } else {
-        if (g_shop_view_logged) {
-            g_shop_view_logged = false;
-            svc_log->info(ctx, "FOV Slider: left the shop, slider on");
+        if (g_excl_reason != Excl::None && g_excl_reason != Excl::Shop &&
+            g_excl_reason != Excl::Talk && g_excl_frames < kExcludeDebounceFrames) {
+            char msg[112];
+            snprintf(msg, sizeof(msg), "FOV Slider: ignored %u-frame blip (%s)",
+                     static_cast<unsigned>(g_excl_frames), excl_name(g_excl_reason));
+            svc_log->info(ctx, msg);
         }
-
-        if (algorithm == kAlgorythmTalk) {
-            // Conversations: the talk camera frames the speakers for its own FOV.
-            target = 1.0f;
-            if (!g_talk_view_logged) {
-                g_talk_view_logged = true;
-                char msg[112];
-                snprintf(msg, sizeof(msg),
-                         "FOV Slider: talk camera (algorithm %d), game FOV %.1f - easing to game FOV",
-                         algorithm, static_cast<double>(cam->mViewCache.mFovy));
-                svc_log->info(ctx, msg);
-            }
-        } else {
-            g_talk_view_logged = false;
-
-            if (demo != 0) {
-                // Scripted story cutscenes (JStudio demos): 0 when none is active.
-                target = 1.0f;
-            } else if (dComIfGp_event_runCheck() &&
-                       (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
-                        is_auru(dComIfGp_event_getTalkPartner()) ||
-                        is_auru(dComIfGp_event_getItemPartner()))) {
-                // Events involving Auru.
-                target = 1.0f;
-            } else if (scripted && staff >= 0) {
-                // Scripted event cameras, only while their camera script is running.
-                target = 1.0f;
-            }
-        }
+        g_excl_reason = reason;
+        g_excl_frames = 1;
     }
 
-    // A new scene starts from where the game wants it, with no visible slide.
-    if (scene_changed) {
-        snap = true;
+    // Shops and the talk camera count immediately. The rest must have held for a few frames.
+    const bool immediate = reason == Excl::Shop || reason == Excl::Talk;
+    const bool excluded =
+        reason != Excl::None && (immediate || g_excl_frames >= kExcludeDebounceFrames);
+
+    // Log when the game's own FOV starts and stops being used, and for how long.
+    if (excluded) {
+        if (!g_excl_active || g_excl_active_reason != reason) {
+            g_excl_active = true;
+            g_excl_active_reason = reason;
+            g_excl_active_frames = 0;
+            char msg[128];
+            snprintf(msg, sizeof(msg), "FOV Slider: game FOV in use: %s (game FOV %.1f)",
+                     excl_name(reason), static_cast<double>(cam->mViewCache.mFovy));
+            svc_log->info(ctx, msg);
+        }
+        ++g_excl_active_frames;
+    } else if (g_excl_active) {
+        g_excl_active = false;
+        char msg[112];
+        snprintf(msg, sizeof(msg), "FOV Slider: slider back on after %s, %u frames",
+                 excl_name(g_excl_active_reason), static_cast<unsigned>(g_excl_active_frames));
+        svc_log->info(ctx, msg);
     }
+
+    const float target = excluded ? 1.0f : want;
+
+    // Shops snap, so they are never zoomed out even for a moment. A new stage also starts from
+    // where the game wants it. Everything else, including room changes, eases.
+    const bool snap = reason == Excl::Shop || stage_changed;
 
     if (snap) {
         g_scale = target;
@@ -446,6 +491,9 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     g_scale_pending = false;
     g_shop_ever_seen = false;
     g_shop_room.valid = false;
+    g_excl_reason = Excl::None;
+    g_excl_frames = 0;
+    g_excl_active = false;
     if (mods::hook::add_pre<CameraRun>(on_camera_run_pre) != MOD_OK) {
         svc_log->warn(mod_ctx,
                       "FOV Slider: could not hook dCamera_c::Run; the FOV may jump briefly after "
