@@ -11,18 +11,10 @@
 // mFovy back at the start of every camera update, so the camera engines and the event save/restore
 // code never see a scaled value.
 //
-// Smooth transitions: the multiplier is eased over a fixed number of camera updates
-// (kTransitionUpdates) with a smoothstep curve, instead of being switched. Smoothstep has zero
-// velocity at both ends, so the zoom starts and finishes gently rather than with the kick an
-// exponential ease gives. Entering a conversation, event or cutscene eases the multiplier to 1
-// (the game's own FOV); leaving eases it back to the slider value. A new stage snaps, so a load
-// never shows a slide.
-//
-// Brief exclusions are ignored: events, cutscene flags and similar states flicker on for a few
-// frames in dungeons, boss fights and the desert. Dropping to the game's FOV for a handful of
-// frames and coming back looks like a snap-back and a second zoom-out, so those reasons only count
-// once they have held for kExcludeDebounceFrames, and then stay counted until they have been gone
-// for kExcludeReleaseUpdates. Shops and the talk camera count at once.
+// Smooth transitions: the multiplier itself is eased toward its target a little every frame
+// (kEase), instead of being switched. Entering a conversation, event or cutscene eases the
+// multiplier to 1 (the game's own FOV); leaving eases it back to the slider value. Shop rooms and
+// scene changes snap, so a shop is never zoomed out even for a moment.
 //
 // Build: this file needs the `game` feature. In CMakeLists.txt:
 //
@@ -92,38 +84,28 @@ constexpr int64_t kFovDefault = 60;  // the value that means "the game's own FOV
 constexpr float kHardMinFov = 10.0f;
 constexpr float kHardMaxFov = 150.0f;
 
-// Transitions are eased over a fixed number of camera updates with a smoothstep curve, not by
-// covering a fraction of the remaining distance each update. An exponential ease starts and stops
-// with a velocity jump, which is what reads as a "snap then settle"; smoothstep has zero velocity at
-// both ends, so the zoom starts and finishes gently.
-//
-// dCamera_c::Run() is one camera update, and the game ticks it at a fixed 30 Hz, so counting updates
-// is a stable time base (frame_interp interpolates between ticks for rendering).
-// 12 updates is 0.4 s, long enough to read as a deliberate zoom rather than a jump.
-constexpr uint32_t kTransitionUpdates = 12;
+// How much of the remaining distance to the target multiplier is covered per camera update.
+// 0.3 per update is roughly a quarter of a second to settle at the game's 30 updates per second.
+constexpr float kEase = 0.3f;
 
 // Below this distance from 1.0 the multiplier counts as "off" and nothing is written.
 constexpr float kScaleEpsilon = 0.002f;
 
-// How far the game's own FOV must move in one camera update to count as a jump rather than its
-// normal easing, and how much of the remaining distance we cover per update when sliding to it.
-// 0.25 per update settles in about a tenth of a second and is gentle enough to read as a settle
-// rather than a cut.
-constexpr float kGameFovJump = 3.0f;
-constexpr float kGameFovEase = 0.25f;
-
-// An exclusion must hold this many camera updates before it takes effect, and then be gone for
-// kExcludeReleaseUpdates before it stops. Entering late and leaving later is what kills a dip:
-// without the release side, a blip that outlives the debounce by one update still drops the FOV all
-// the way to the game's own and eases it back out, which is the flicker that was still visible.
-// 6 updates is about a fifth of a second at 30 updates per second.
-constexpr uint32_t kExcludeDebounceFrames = 6;
-constexpr uint32_t kExcludeReleaseUpdates = 12;
-
 // Algorythmn() value of dCamera_c::talktoCamera. dCamera_c::Run() calls
 // engine_tbl[mCamParam.Algorythmn(style)] directly, so the number IS the index into engine_tbl:
 //   0 letCamera, 1 chaseCamera, 2 lockonCamera, 3 talktoCamera, 4 subjectCamera, ...
+// Algorythmn() values that must keep the game's own FOV. dCamera_c::Run() calls
+// engine_tbl[mCamParam.Algorythmn(style)], so the number IS the index into engine_tbl:
+//   0 letCamera, 1 chaseCamera, 2 lockonCamera, 3 talktoCamera, 4 subjectCamera, 5 fixedPosition,
+//   6 fixedFrame, 7 towerCamera, 8 rideCamera, 9 manualCamera, 10 eventCamera, 11 hookshotCamera,
+//   12 colosseumCamera, 13 observeCamera, 14 magneCamera, 15 railCamera, 16 paraRailCamera,
+//   17 oneSideCamera, ...
+//
+// 17 (oneSideCamera) is what the shop counter and other one-sided conversations actually report -
+// the mod's own log shows "camera algorithm 17" at the counter, never 3 - and it writes
+// mViewCache.mFovy directly with no easing, so multiplying it flips the FOV every update.
 constexpr int kAlgorythmTalk = 3;
+constexpr int kAlgorythmOneSide = 17;
 
 // The shop hold is counted in frames, not milliseconds, so this file does not include <chrono>.
 // MSVC 14.52 fails to compile <chrono> at all (its tzdb_list instantiates
@@ -132,49 +114,18 @@ constexpr int kAlgorythmTalk = 3;
 // bridge the frame or two where shop_process stops before the shop camera comes down.
 constexpr uint32_t kShopHoldFrames = 20;
 
-// Why the game's own FOV is wanted on a given frame.
-enum class Excl { None, Shop, Talk, Demo, Auru, Scripted };
-
-const char* excl_name(Excl e) {
-    switch (e) {
-    case Excl::Shop: return "shop";
-    case Excl::Talk: return "talk camera";
-    case Excl::Demo: return "cutscene (demo)";
-    case Excl::Auru: return "Auru event";
-    case Excl::Scripted: return "scripted event camera";
-    default: return "none";
-    }
-}
-
 ConfigVarHandle g_fov = 0;  // int, 45..90, 60 = game default
 
 // The multiplier currently applied to the game's FOV (1.0 = the game's own).
 float g_scale = 1.0f;
-
-// Eased transition state: where the multiplier is heading, where it started from, and how many
-// updates into the transition we are. When the target changes mid-transition the current value
-// becomes the new start, so a reversal (entering and leaving an exclusion back to back) stays
-// continuous instead of jumping.
-float g_scale_from = 1.0f;
-float g_scale_to = 1.0f;
-uint32_t g_transition_elapsed = 0;
-bool g_transition_active = false;
-
-// Exclusion tracking: the reason seen on the last frame, how many frames in a row it has held, and
-// whether it is currently in effect.
-Excl g_excl_reason = Excl::None;
-uint32_t g_excl_frames = 0;
-bool g_excl_active = false;
-Excl g_excl_active_reason = Excl::None;
-uint32_t g_excl_active_frames = 0;
-// Updates since nothing wanted the game's FOV while an exclusion was still in effect.
-uint32_t g_excl_quiet = 0;
 
 // Shop flow (counter / browsing) timing, in camera frames (dCamera_c::mFrameCounter
 // advances once per Run(), i.e. once per frame).
 uint32_t g_shop_last_seen = 0;
 bool g_shop_ever_seen = false;
 bool g_shop_hook_ok = false;
+bool g_shop_view_logged = false;
+bool g_talk_view_logged = false;
 
 // Set by the shop_process hook, consumed by the next bumpCheck so the frame stamp comes from
 // dCamera_c::mFrameCounter rather than a wall clock.
@@ -205,14 +156,6 @@ bool g_trace_evcam = false;
 // scaling and what we wrote, and put the game's value back at the start of the next camera update.
 float g_pre_scale_fovy = 0.0f;
 float g_scaled_fovy = 0.0f;
-
-// The game's own FOV as seen on the last camera update, and the smoothed value actually used.
-// The game sets mViewCache.mFovy abruptly in several places (Reset(), popInfo(), room loads,
-// event recovery), and multiplying an abrupt value by our multiplier makes the rendered FOV jump
-// by that same abrupt step. We ease toward the game's value instead, so a room change or the end
-// of a cutscene never produces a visible snap - the FOV just settles.
-float g_game_fovy = 0.0f;
-bool g_game_fovy_valid = false;
 bool g_scale_pending = false;
 
 // True while a shop's flow ran within the last few frames.
@@ -311,23 +254,19 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     }
 
     // One log line per scene change, so a shop that is not detected can be identified from the log.
-    // stage_changed is only true for a different STAGE: rooms change constantly inside dungeons and
-    // the desert, and those must not snap the multiplier.
-    bool stage_changed = false;
+    bool scene_changed = false;
     {
         const char* stage = dComIfGp_getStartStageName();
         const int room = static_cast<int>(dComIfGp_roomControl_getStayNo());
-        if (stage != nullptr) {
-            const bool stage_differs = strncmp(stage, g_last_stage, sizeof(g_last_stage)) != 0;
-            if (room != g_last_room || stage_differs) {
-                snprintf(g_last_stage, sizeof(g_last_stage), "%s", stage);
-                g_last_room = room;
-                stage_changed = stage_differs;
-                char msg[112];
-                snprintf(msg, sizeof(msg), "FOV Slider: scene %s room %d (shop room: %s)", stage,
-                         room, in_shop_room() ? "yes" : "no");
-                svc_log->info(ctx, msg);
-            }
+        if (stage != nullptr &&
+            (room != g_last_room || strncmp(stage, g_last_stage, sizeof(g_last_stage)) != 0)) {
+            snprintf(g_last_stage, sizeof(g_last_stage), "%s", stage);
+            g_last_room = room;
+            scene_changed = true;
+            char msg[112];
+            snprintf(msg, sizeof(msg), "FOV Slider: scene %s room %d (shop room: %s)", stage, room,
+                     in_shop_room() ? "yes" : "no");
+            svc_log->info(ctx, msg);
         }
     }
 
@@ -364,7 +303,8 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     if (setting > kFovMax) setting = kFovMax;
 
     // The multiplier the slider asks for when nothing excludes it.
-    const float want = static_cast<float>(setting) / static_cast<float>(kFovDefault);
+    float target = static_cast<float>(setting) / static_cast<float>(kFovDefault);
+    bool snap = false;  // true: jump to the target instead of easing
 
     // The flow's frame stamp is refreshed here, where the camera's frame counter is available.
     const uint32_t frame = cam->mFrameCounter;
@@ -373,111 +313,65 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         g_shop_last_seen = frame;
     }
 
-    // Which reason, if any, wants the game's own FOV on this frame.
-    Excl reason = Excl::None;
     if (in_shop_room() || shop_running(frame)) {
-        reason = Excl::Shop;
-    } else if (algorithm == kAlgorythmTalk) {
-        reason = Excl::Talk;
-    } else if (demo != 0) {
-        reason = Excl::Demo;
-    } else if (dComIfGp_event_runCheck() &&
-               (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
-                is_auru(dComIfGp_event_getTalkPartner()) ||
-                is_auru(dComIfGp_event_getItemPartner()))) {
-        reason = Excl::Auru;
-    } else if (scripted && staff >= 0) {
-        reason = Excl::Scripted;
-    }
-
-    // How many frames in a row this reason has held. A reason that ended before it counted is
-    // logged, so short flickers that would have caused a dip can be seen in the log.
-    if (reason == g_excl_reason) {
-        if (g_excl_frames < 1000000u) {
-            ++g_excl_frames;
+        // Shops keep the game's own FOV, immediately and for as long as you are in them.
+        target = 1.0f;
+        snap = true;
+        if (!g_shop_view_logged) {
+            g_shop_view_logged = true;
+            char msg[128];
+            snprintf(msg, sizeof(msg), "FOV Slider: shop (%s), game FOV %.1f - slider off",
+                     in_shop_room() ? "shop room" : "shop flow",
+                     static_cast<double>(cam->mViewCache.mFovy));
+            svc_log->info(ctx, msg);
         }
     } else {
-        if (g_excl_reason != Excl::None && g_excl_reason != Excl::Shop &&
-            g_excl_reason != Excl::Talk && g_excl_frames < kExcludeDebounceFrames) {
-            char msg[112];
-            snprintf(msg, sizeof(msg), "FOV Slider: ignored %u-frame blip (%s)",
-                     static_cast<unsigned>(g_excl_frames), excl_name(g_excl_reason));
-            svc_log->info(ctx, msg);
+        if (g_shop_view_logged) {
+            g_shop_view_logged = false;
+            svc_log->info(ctx, "FOV Slider: left the shop, slider on");
         }
-        g_excl_reason = reason;
-        g_excl_frames = 1;
-    }
 
-    // Shops and the talk camera count immediately. The rest must have held for a few frames, and
-    // once in effect they stay in effect until they have been gone for kExcludeReleaseUpdates, so a
-    // reason that flickers does not drop the FOV and immediately restore it.
-    const bool immediate = reason == Excl::Shop || reason == Excl::Talk;
-    bool excluded = reason != Excl::None && (immediate || g_excl_frames >= kExcludeDebounceFrames);
-    if (excluded) {
-        g_excl_quiet = 0;
-    } else if (g_excl_active && reason == Excl::None) {
-        // Nothing wants the game's FOV this update, but an exclusion is still in effect: hold it
-        // until the quiet spell has lasted kExcludeReleaseUpdates. This is the release side of the
-        // hysteresis, and it must not reset its own counter.
-        if (g_excl_quiet < kExcludeReleaseUpdates) {
-            ++g_excl_quiet;
-            excluded = true;
-        }
-    }
-
-    // Log when the game's own FOV starts and stops being used, and for how long.
-    if (excluded) {
-        if (!g_excl_active || (reason != Excl::None && g_excl_active_reason != reason)) {
-            g_excl_active = true;
-            g_excl_active_reason = reason;
-            g_excl_active_frames = 0;
-            char msg[128];
-            snprintf(msg, sizeof(msg), "FOV Slider: game FOV in use: %s (game FOV %.1f)",
-                     excl_name(reason), static_cast<double>(cam->mViewCache.mFovy));
-            svc_log->info(ctx, msg);
-        }
-        ++g_excl_active_frames;
-    } else if (g_excl_active) {
-        g_excl_active = false;
-        char msg[112];
-        snprintf(msg, sizeof(msg), "FOV Slider: slider back on after %s, %u frames",
-                 excl_name(g_excl_active_reason), static_cast<unsigned>(g_excl_active_frames));
-        svc_log->info(ctx, msg);
-    }
-
-    const float target = excluded ? 1.0f : want;
-
-    // A new stage resets the game's own FOV reference: the value the new stage starts with is not a
-    // jump away from the old one, it is simply a different place. The multiplier still eases, so the
-    // load never shows a slide and never shows a cut either.
-    if (stage_changed) {
-        g_game_fovy_valid = false;
-        g_scale_from = g_scale;
-        g_scale_to = target;
-        g_transition_elapsed = 0;
-        g_transition_active = abs_f(target - g_scale) > kScaleEpsilon;
-    }
-
-    // Start a transition whenever the target moves, from wherever the multiplier is right now.
-    if (!g_transition_active || abs_f(target - g_scale_to) > kScaleEpsilon) {
-        g_scale_from = g_scale;
-        g_scale_to = target;
-        g_transition_elapsed = 0;
-        g_transition_active = abs_f(g_scale_to - g_scale_from) > kScaleEpsilon;
-    }
-
-    if (g_transition_active) {
-        ++g_transition_elapsed;
-        if (g_transition_elapsed >= kTransitionUpdates) {
-            g_scale = g_scale_to;
-            g_transition_active = false;
+        if (algorithm == kAlgorythmTalk || algorithm == kAlgorythmOneSide) {
+            // Conversations: the talk camera frames the speakers for its own FOV.
+            target = 1.0f;
+            if (!g_talk_view_logged) {
+                g_talk_view_logged = true;
+                char msg[112];
+                snprintf(msg, sizeof(msg),
+                         "FOV Slider: talk camera (algorithm %d), game FOV %.1f - easing to game FOV",
+                         algorithm, static_cast<double>(cam->mViewCache.mFovy));
+                svc_log->info(ctx, msg);
+            }
         } else {
-            // Smoothstep: zero velocity at both ends, so the zoom neither starts nor finishes with a
-            // visible kick. t goes 0..1 across the transition.
-            const float t = static_cast<float>(g_transition_elapsed) /
-                            static_cast<float>(kTransitionUpdates);
-            const float eased = t * t * (3.0f - 2.0f * t);
-            g_scale = g_scale_from + (g_scale_to - g_scale_from) * eased;
+            g_talk_view_logged = false;
+
+            if (demo != 0) {
+                // Scripted story cutscenes (JStudio demos): 0 when none is active.
+                target = 1.0f;
+            } else if (dComIfGp_event_runCheck() &&
+                       (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
+                        is_auru(dComIfGp_event_getTalkPartner()) ||
+                        is_auru(dComIfGp_event_getItemPartner()))) {
+                // Events involving Auru.
+                target = 1.0f;
+            } else if (scripted && staff >= 0) {
+                // Scripted event cameras, only while their camera script is running.
+                target = 1.0f;
+            }
+        }
+    }
+
+    // A new scene starts from where the game wants it, with no visible slide.
+    if (scene_changed) {
+        snap = true;
+    }
+
+    if (snap) {
+        g_scale = target;
+    } else {
+        g_scale += (target - g_scale) * kEase;
+        if (abs_f(target - g_scale) < kScaleEpsilon) {
+            g_scale = target;
         }
     }
 
@@ -486,22 +380,9 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         return HOOK_CONTINUE;
     }
 
-    // The game's own FOV, eased. A change of more than kGameFovJump counts as the game jumping its
-    // value (a room load, Reset(), a cutscene restoring a saved view) rather than its normal slow
-    // easing, and we slide to the new value over a few updates instead of snapping to it.
-    const float raw = static_cast<float>(cam->mViewCache.mFovy);
-    if (!g_game_fovy_valid || abs_f(raw - g_game_fovy) > kGameFovJump) {
-        g_game_fovy_valid = true;
-        // Start from the old value and ease toward the new one, unless this is the first update.
-        if (abs_f(g_game_fovy) < 0.001f) {
-            g_game_fovy = raw;
-        }
-    }
-    g_game_fovy += (raw - g_game_fovy) * kGameFovEase;
-
-    // Scale the eased FOV. Write ONLY mFovy: mViewCache.mFovy is the game's easing state and
+    // Scale the game's own FOV. Write ONLY mFovy: mViewCache.mFovy is the game's easing state and
     // must stay the game's.
-    float scaled = g_game_fovy * g_scale;
+    float scaled = static_cast<float>(cam->mViewCache.mFovy) * g_scale;
     if (scaled < kHardMinFov) scaled = kHardMinFov;
     if (scaled > kHardMaxFov) scaled = kHardMaxFov;
     g_pre_scale_fovy = static_cast<float>(cam->mFovy);
@@ -561,18 +442,8 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     // The other hooks are optional: each one that fails is reported and the rest still work.
     g_scale = 1.0f;
     g_scale_pending = false;
-    g_scale_from = 1.0f;
-    g_scale_to = 1.0f;
-    g_game_fovy = 0.0f;
-    g_game_fovy_valid = false;
-    g_transition_elapsed = 0;
-    g_transition_active = false;
     g_shop_ever_seen = false;
     g_shop_room.valid = false;
-    g_excl_reason = Excl::None;
-    g_excl_frames = 0;
-    g_excl_active = false;
-    g_excl_quiet = 0;
     if (mods::hook::add_pre<CameraRun>(on_camera_run_pre) != MOD_OK) {
         svc_log->warn(mod_ctx,
                       "FOV Slider: could not hook dCamera_c::Run; the FOV may jump briefly after "
