@@ -84,6 +84,8 @@ constexpr int64_t kFovDefault = 60;  // the value that means "the game's own FOV
 constexpr float kHardMinFov = 10.0f;
 constexpr float kHardMaxFov = 150.0f;
 
+float abs_f(float v) { return v < 0.0f ? -v : v; }
+
 // How much of the remaining distance to the target multiplier is covered per camera update.
 // 0.3 per update is roughly a quarter of a second to settle at the game's 30 updates per second.
 constexpr float kEase = 0.3f;
@@ -107,6 +109,41 @@ constexpr float kScaleEpsilon = 0.002f;
 constexpr int kAlgorythmTalk = 3;
 constexpr int kAlgorythmOneSide = 17;
 
+// The cutscene camera's FOV before we multiplied it, and the last value we wrote.
+float g_demo_base_fovy = -1.0f;
+float g_demo_last_written = -1.0f;
+bool g_demo_view_logged = false;
+
+// Cutscenes: camera_execute() takes the rendered FOV from dDemo_camera_c::mProjFovy when the shot
+// enables ENABLE_PROJ_FOVY_e, not from dCamera_c::mFovy, so writing mFovy there does nothing. Scale
+// the demo camera's own field instead. Vertical FOV is scaled, which keeps the vertical framing
+// (heads stay where they were) and opens the view horizontally; the letterbox is a scissor rectangle
+// that widezoom_correction() only rewrites when isWideZoom() is on, so the bars are untouched.
+// Returns true when a demo camera was found and scaled.
+bool scale_demo_fovy(float i_scale) {
+    if (dDemo_c::getMode() == 0) {
+        return false;
+    }
+    dDemo_camera_c* demo = dDemo_c::getCamera();
+    if (demo == nullptr || !demo->checkEnable(dDemo_camera_c::ENABLE_PROJ_FOVY_e)) {
+        return false;
+    }
+    // The demo data is the game's; keep its value and apply our multiplier on top each update.
+    // If the value is no longer what we wrote, the script has moved to a new shot (or this is the
+    // first update), so take what it set as the new base. This is what stops the multiplier
+    // compounding frame after frame.
+    const float live = demo->getFovy();
+    if (g_demo_base_fovy < 0.0f || abs_f(live - g_demo_last_written) > 0.01f) {
+        g_demo_base_fovy = live;
+    }
+    float scaled = g_demo_base_fovy * i_scale;
+    if (scaled < kHardMinFov) scaled = kHardMinFov;
+    if (scaled > kHardMaxFov) scaled = kHardMaxFov;
+    demo->JSGSetProjectionFovy(scaled);
+    g_demo_last_written = scaled;
+    return true;
+}
+
 // The shop hold is counted in frames, not milliseconds, so this file does not include <chrono>.
 // MSVC 14.52 fails to compile <chrono> at all (its tzdb_list instantiates
 // forward_list<tzdb>, whose clear() calls std::exchange(head, nullptr) with nullptr
@@ -115,6 +152,7 @@ constexpr int kAlgorythmOneSide = 17;
 constexpr uint32_t kShopHoldFrames = 20;
 
 ConfigVarHandle g_fov = 0;  // int, 45..90, 60 = game default
+ConfigVarHandle g_cutscene = 0;  // bool, false = cutscenes keep the game's own FOV
 
 // The multiplier currently applied to the game's FOV (1.0 = the game's own).
 float g_scale = 1.0f;
@@ -213,7 +251,6 @@ int camera_algorithm(dCamera_c* cam) {
     return cam->mCamParam.Algorythmn();
 }
 
-float abs_f(float v) { return v < 0.0f ? -v : v; }
 
 // Runs when a shop NPC starts up.
 HookAction on_shop_init_pre(ModContext* ctx, void* args, void*, void*) {
@@ -347,7 +384,16 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
 
             if (demo != 0) {
                 // Scripted story cutscenes (JStudio demos): 0 when none is active.
-                target = 1.0f;
+                // The slider now applies here too - scale_demo_fovy() writes the demo camera's own
+                // FOV, which is what actually renders during a shot with ENABLE_PROJ_FOVY_e.
+                if (!g_demo_view_logged) {
+                    g_demo_view_logged = true;
+                    char msg[128];
+                    snprintf(msg, sizeof(msg),
+                             "FOV Slider: cutscene, scaling demo camera FOV %.1f x %.2f",
+                             static_cast<double>(g_demo_base_fovy), static_cast<double>(g_scale));
+                    svc_log->info(ctx, msg);
+                }
             } else if (dComIfGp_event_runCheck() &&
                        (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
                         is_auru(dComIfGp_event_getTalkPartner()) ||
@@ -373,6 +419,21 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         if (abs_f(target - g_scale) < kScaleEpsilon) {
             g_scale = target;
         }
+    }
+
+    // Cutscenes render from the demo camera's own FOV, not from mFovy, so scale that here - before
+    // the early return below, and whether or not the slider is otherwise excluded. Only when the
+    // cutscene option is switched on; off is the game's own framing, untouched.
+    bool cutscene_on = false;
+    svc_config->get_bool(ctx, g_cutscene, &cutscene_on);
+    if (demo != 0 && cutscene_on) {
+        scale_demo_fovy(g_scale);
+    } else {
+        // Off, or no cutscene: forget the remembered shot so the next one starts from the game's
+        // own value. Nothing is written to the demo camera, so the script's framing stands.
+        g_demo_base_fovy = -1.0f;
+        g_demo_last_written = -1.0f;
+        g_demo_view_logged = false;
     }
 
     // Multiplier is 1: the game's FOV is used untouched, nothing to write.
@@ -411,6 +472,20 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     fov.suffix = "\xC2\xB0";  // degree sign (UTF-8)
     svc_ui->pane_add_control(mod_ctx, panel, &fov, nullptr);
 
+    svc_ui->pane_add_section(mod_ctx, panel, "Cutscenes");
+
+    UiControlDesc cutscene = UI_CONTROL_DESC_INIT;
+    cutscene.kind = UI_CONTROL_TOGGLE;
+    cutscene.label = "Apply to cutscenes";
+    cutscene.help_rml =
+        "Off by default. When on, the field of view above also applies to story cutscenes. "
+        "Cutscenes render from their own camera, so this scales that camera's vertical field "
+        "of view: the vertical framing is kept and the extra view opens sideways inside the "
+        "same letterbox. Off leaves every cutscene exactly as the game framed it.";
+    cutscene.binding = UI_BINDING_CONFIG_VAR;
+    cutscene.config_var = g_cutscene;
+    svc_ui->pane_add_control(mod_ctx, panel, &cutscene, nullptr);
+
     return MOD_OK;
 }
 
@@ -425,6 +500,14 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     desc.default_int = kFovDefault;
     if (svc_config->register_var(mod_ctx, &desc, &g_fov) != MOD_OK) {
         return mods::set_error(error, MOD_ERROR, "failed to register fov setting");
+    }
+
+    ConfigVarDesc cutscene = CONFIG_VAR_DESC_INIT;
+    cutscene.name = "cutscene_fov";
+    cutscene.type = CONFIG_VAR_BOOL;
+    cutscene.default_bool = false;
+    if (svc_config->register_var(mod_ctx, &cutscene, &g_cutscene) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register cutscene_fov setting");
     }
 
     UiModsPanelDesc panel = UI_MODS_PANEL_DESC_INIT;
