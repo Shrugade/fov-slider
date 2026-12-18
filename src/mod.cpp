@@ -206,7 +206,7 @@ int park_scan_actor(void* i_actor, void* i_data) {
 
     ParkWatch* slot = nullptr;
     for (int i = 0; i < kParkWatchMax; ++i) {
-        if (g_park[i].seen && g_park[i].id == actor->base.id) {
+        if (g_park[i].seen && g_park[i].id == fopAcM_GetID(actor)) {
             slot = &g_park[i];
             break;
         }
@@ -216,7 +216,7 @@ int park_scan_actor(void* i_actor, void* i_data) {
             if (!g_park[i].seen) {
                 slot = &g_park[i];
                 slot->seen = true;
-                slot->id = actor->base.id;
+                slot->id = fopAcM_GetID(actor);
                 slot->lastPos = actor->current.pos;
                 slot->stillFrames = 0;
                 slot->movingFrames = 0;
@@ -249,7 +249,14 @@ int park_scan_actor(void* i_actor, void* i_data) {
 // Forget every tracked actor and any hold in progress.
 void park_watch_reset() {
     for (int i = 0; i < kParkWatchMax; ++i) {
-        g_park[i] = ParkWatch{};
+        ParkWatch& w = g_park[i];
+        w.id = 0;
+        w.lastPos.x = 0.0f;
+        w.lastPos.y = 0.0f;
+        w.lastPos.z = 0.0f;
+        w.stillFrames = 0;
+        w.movingFrames = 0;
+        w.seen = false;
     }
     g_park_hold = 0;
 }
