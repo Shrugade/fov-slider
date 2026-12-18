@@ -57,6 +57,8 @@
 #include "d/d_cam_param.h"  // dCamParam_c: Algorythmn
 #include "d/d_shop_system.h"  // dShopSystem_c
 #include "f_op/f_op_actor_mng.h"  // fopAcM_GetProfName, fopAcM_GetRoomNo
+#include "f_op/f_op_actor_iter.h"  // fopAcIt_Executor
+#include "f_op/f_op_actor.h"  // fopAc_ac_c: current.pos, speedF
 #include "f_pc/f_pc_name.h"  // fpcNm_NPC_RAFREL_e
 
 #include <cstdint>
@@ -159,6 +161,111 @@ float quantise_to_step_of_1_5(float i_scale) {
     return step;
 }
 
+// A character that has just stopped walking looks wrong at a wide FOV: the game parked it mid-shot
+// and the pose was framed for the game's own lens. Detect that moment and hold the slider off for a
+// short while.
+//
+// "Parked" = an actor that was moving and is now still, for a few frames running. Only actors near
+// the camera count, so a background villager standing still does not hold the FOV down all
+// cutscene.
+struct ParkWatch {
+    fpc_ProcID id;
+    cXyz lastPos;
+    uint16_t stillFrames;
+    uint16_t movingFrames;
+    bool seen;
+};
+
+constexpr int kParkWatchMax = 24;         // how many actors are tracked at once
+constexpr uint16_t kParkStillFrames = 4;  // frames of no movement that count as stopped
+constexpr uint16_t kParkMovingFrames = 4; // frames of movement that count as walking again
+constexpr uint16_t kParkHoldFrames = 20;  // how long the slider stays off after a stop
+constexpr float kParkMoveEpsilon = 0.5f;  // units per frame that count as movement
+constexpr float kParkNearDist = 700.0f;   // only actors this close to the camera matter
+
+ParkWatch g_park[kParkWatchMax];
+uint16_t g_park_hold = 0;   // frames left with the slider held off
+
+struct ParkScan {
+    const cXyz* eye;
+    bool stopped;
+};
+
+int park_scan_actor(void* i_actor, void* i_data) {
+    auto* actor = static_cast<fopAc_ac_c*>(i_actor);
+    auto* scan = static_cast<ParkScan*>(i_data);
+    if (actor == nullptr || scan == nullptr) {
+        return 1;
+    }
+
+    // Only actors near the lens can look awkward in frame.
+    const cXyz delta = actor->current.pos - *scan->eye;
+    if (delta.abs() > kParkNearDist) {
+        return 1;
+    }
+
+    ParkWatch* slot = nullptr;
+    for (int i = 0; i < kParkWatchMax; ++i) {
+        if (g_park[i].seen && g_park[i].id == actor->base.id) {
+            slot = &g_park[i];
+            break;
+        }
+    }
+    if (slot == nullptr) {
+        for (int i = 0; i < kParkWatchMax; ++i) {
+            if (!g_park[i].seen) {
+                slot = &g_park[i];
+                slot->seen = true;
+                slot->id = actor->base.id;
+                slot->lastPos = actor->current.pos;
+                slot->stillFrames = 0;
+                slot->movingFrames = 0;
+                break;
+            }
+        }
+        if (slot == nullptr) {
+            return 1;
+        }
+    }
+
+    const cXyz moved = actor->current.pos - slot->lastPos;
+    slot->lastPos = actor->current.pos;
+    const bool is_moving = moved.abs() > kParkMoveEpsilon || actor->speedF > kParkMoveEpsilon;
+
+    if (is_moving) {
+        slot->movingFrames++;
+        slot->stillFrames = 0;
+    } else {
+        slot->stillFrames++;
+        // Was walking and has just come to a stop: this is the moment that reads badly.
+        if (slot->stillFrames >= kParkStillFrames && slot->movingFrames >= kParkMovingFrames) {
+            scan->stopped = true;
+            slot->movingFrames = 0;
+        }
+    }
+    return 1;
+}
+
+// Forget every tracked actor and any hold in progress.
+void park_watch_reset() {
+    for (int i = 0; i < kParkWatchMax; ++i) {
+        g_park[i] = ParkWatch{};
+    }
+    g_park_hold = 0;
+}
+
+// True while a character near the camera has just stopped moving.
+bool park_hold_active(const cXyz* i_eye) {
+    ParkScan scan{i_eye, false};
+    fopAcIt_Executor(park_scan_actor, &scan);
+    if (scan.stopped) {
+        g_park_hold = kParkHoldFrames;
+    } else if (g_park_hold > 0) {
+        g_park_hold--;
+    }
+    return g_park_hold > 0;
+}
+
 bool scale_demo_fovy(float i_scale, float i_base_fovy, float* o_scaled) {
     if (dDemo_c::getMode() == 0) {
         return false;
@@ -192,6 +299,7 @@ constexpr uint32_t kShopHoldFrames = 20;
 
 ConfigVarHandle g_fov = 0;  // int, 45..90, 60 = game default
 ConfigVarHandle g_cutscene = 0;  // bool, false = cutscenes keep the game's own FOV
+ConfigVarHandle g_park_guard = 0;  // bool, hold the FOV off when a character just stopped
 
 // The multiplier currently applied to the game's FOV (1.0 = the game's own).
 float g_scale = 1.0f;
@@ -388,6 +496,8 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     // and by the cutscene scaling further down.
     bool cutscene_on = false;
     svc_config->get_bool(ctx, g_cutscene, &cutscene_on);
+    bool park_guard_on = false;
+    svc_config->get_bool(ctx, g_park_guard, &park_guard_on);
     bool snap = false;  // true: jump to the target instead of easing
 
     // The flow's frame stamp is refreshed here, where the camera's frame counter is available.
@@ -435,6 +545,12 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
                 // the game's own framing is left alone, released at once so a cutscene never
                 // inherits a widened value from the frame before it.
                 if (!cutscene_on) {
+                    target = 1.0f;
+                    snap = true;
+                } else if (park_guard_on && park_hold_active(&cam->mViewCache.mEye)) {
+                    // A character near the lens has just stopped moving. The game parked it for the
+                    // shot's own framing; at a wider FOV that pose reads badly, so hold the slider
+                    // off until it moves again.
                     target = 1.0f;
                     snap = true;
                 }
@@ -499,6 +615,10 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         // Off, or no cutscene. Nothing is written to the demo camera, so the script's framing
         // stands; the flag only re-arms the log line for the next cutscene.
         g_demo_view_logged = false;
+        if (demo == 0) {
+            // Outside a cutscene nothing is tracked: a new one starts from a clean slate.
+            park_watch_reset();
+        }
     }
 
     // Multiplier is 1: the game's FOV is used untouched, nothing to write.
@@ -551,6 +671,18 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     cutscene.config_var = g_cutscene;
     svc_ui->pane_add_control(mod_ctx, panel, &cutscene, nullptr);
 
+    UiControlDesc park = UI_CONTROL_DESC_INIT;
+    park.kind = UI_CONTROL_TOGGLE;
+    park.label = "Guard parked characters";
+    park.help_rml =
+        "On by default. In cutscenes, when a character near the camera has just walked to a "
+        "mark and stopped, the game framed that pose for its own lens - at a wider field of view "
+        "it reads badly. This holds the field of view at the game's own for a moment when that "
+        "happens, then widens again once the character moves.";
+    park.binding = UI_BINDING_CONFIG_VAR;
+    park.config_var = g_park_guard;
+    svc_ui->pane_add_control(mod_ctx, panel, &park, nullptr);
+
     return MOD_OK;
 }
 
@@ -573,6 +705,14 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     cutscene.default_bool = false;
     if (svc_config->register_var(mod_ctx, &cutscene, &g_cutscene) != MOD_OK) {
         return mods::set_error(error, MOD_ERROR, "failed to register cutscene_fov setting");
+    }
+
+    ConfigVarDesc park = CONFIG_VAR_DESC_INIT;
+    park.name = "cutscene_park_guard";
+    park.type = CONFIG_VAR_BOOL;
+    park.default_bool = true;
+    if (svc_config->register_var(mod_ctx, &park, &g_park_guard) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register cutscene_park_guard setting");
     }
 
     UiModsPanelDesc panel = UI_MODS_PANEL_DESC_INIT;
