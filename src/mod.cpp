@@ -384,16 +384,15 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
 
             if (demo != 0) {
                 // Scripted story cutscenes (JStudio demos): 0 when none is active.
-                // The slider now applies here too - scale_demo_fovy() writes the demo camera's own
-                // FOV, which is what actually renders during a shot with ENABLE_PROJ_FOVY_e.
-                if (!g_demo_view_logged) {
-                    g_demo_view_logged = true;
-                    char msg[128];
-                    snprintf(msg, sizeof(msg),
-                             "FOV Slider: cutscene, scaling demo camera FOV %.1f x %.2f",
-                             static_cast<double>(g_demo_base_fovy), static_cast<double>(g_scale));
-                    svc_log->info(ctx, msg);
-                }
+                //
+                // While a demo camera exists, camera_execute() never takes its FOV from
+                // dCamera->Fovy() - it keeps whatever fopCamM already held, which is the value
+                // written on the last gameplay frame. So a scaled mFovy would be frozen into the
+                // cutscene as an unintended wide shot. Release the slider here; the demo camera's
+                // own FOV is scaled below instead, and only when the cutscene option is on.
+                // Snapped, not eased: one scaled frame is enough to freeze into fopCamM.
+                target = 1.0f;
+                snap = true;
             } else if (dComIfGp_event_runCheck() &&
                        (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
                         is_auru(dComIfGp_event_getTalkPartner()) ||
@@ -427,7 +426,14 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     bool cutscene_on = false;
     svc_config->get_bool(ctx, g_cutscene, &cutscene_on);
     if (demo != 0 && cutscene_on) {
-        scale_demo_fovy(g_scale);
+        if (scale_demo_fovy(g_scale) && !g_demo_view_logged) {
+            g_demo_view_logged = true;
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "FOV Slider: cutscene, scaling demo camera FOV %.1f x %.2f",
+                     static_cast<double>(g_demo_base_fovy), static_cast<double>(g_scale));
+            svc_log->info(ctx, msg);
+        }
     } else {
         // Off, or no cutscene: forget the remembered shot so the next one starts from the game's
         // own value. Nothing is written to the demo camera, so the script's framing stands.
