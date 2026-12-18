@@ -109,9 +109,8 @@ constexpr float kScaleEpsilon = 0.002f;
 constexpr int kAlgorythmTalk = 3;
 constexpr int kAlgorythmOneSide = 17;
 
-// The cutscene camera's FOV before we multiplied it, and the last value we wrote.
-float g_demo_base_fovy = -1.0f;
-float g_demo_last_written = -1.0f;
+// Set once the cutscene scaling has been logged for the current cutscene, so the log line does not
+// repeat every update.
 bool g_demo_view_logged = false;
 
 // Cutscenes: camera_execute() takes the rendered FOV from dDemo_camera_c::mProjFovy when the shot
@@ -120,7 +119,7 @@ bool g_demo_view_logged = false;
 // (heads stay where they were) and opens the view horizontally; the letterbox is a scissor rectangle
 // that widezoom_correction() only rewrites when isWideZoom() is on, so the bars are untouched.
 // Returns true when a demo camera was found and scaled.
-bool scale_demo_fovy(float i_scale, float i_fallback_fovy) {
+bool scale_demo_fovy(float i_scale, float i_base_fovy, float* o_scaled) {
     if (dDemo_c::getMode() == 0) {
         return false;
     }
@@ -128,26 +127,19 @@ bool scale_demo_fovy(float i_scale, float i_fallback_fovy) {
     if (demo == nullptr) {
         return false;
     }
-    // No checkEnable(ENABLE_PROJ_FOVY_e) here on purpose. The game only reads this camera's FOV
-    // when the shot sets that flag; when it does not, the cutscene renders fopCamM's leftover
-    // value instead - which is exactly the shot that needs fixing. Enabling the flag is what makes
-    // our value the one that renders, so do it unconditionally.
-    // The demo data is the game's; keep its value and apply our multiplier on top each update.
-    // If the value is no longer what we wrote, the script has moved to a new shot (or this is the
-    // first update), so take what it set as the new base. This is what stops the multiplier
-    // compounding frame after frame.
-    // The base is the script's own FOV when it set one; when it did not, mProjFovy is 0 and the
-    // shot is really rendering fopCamM's leftover, which is the game's own FOV for this scene.
-    const float script_fovy = demo->getFovy();
-    const float live = script_fovy > 1.0f ? script_fovy : i_fallback_fovy;
-    if (g_demo_base_fovy < 0.0f || abs_f(live - g_demo_last_written) > 0.01f) {
-        g_demo_base_fovy = live;
-    }
-    float scaled = g_demo_base_fovy * i_scale;
+    // No checkEnable(ENABLE_PROJ_FOVY_e) test here on purpose. The game only reads this camera's
+    // FOV when the shot sets that flag; when it does not, the cutscene renders fopCamM's leftover
+    // instead - and that is exactly the shot that needs fixing.
+    //
+    // The base is ALWAYS the game's own FOV for this scene - mViewCache.mFovy, which the game
+    // maintains and we never write. The demo camera's field is deliberately not read back: we
+    // write into it, so using it as the next base turns our own output into the next input, which
+    // is how the FOV climbed 26.3 -> 39.4 -> 59.1 -> 88.6 -> 133 -> clamped 150 across successive
+    // cutscenes. Nothing we write can become a base this way, whatever the demo camera keeps.
+    float scaled = i_base_fovy * i_scale;
     if (scaled < kHardMinFov) scaled = kHardMinFov;
     if (scaled > kHardMaxFov) scaled = kHardMaxFov;
-    demo->JSGSetProjectionFovy(scaled);
-    g_demo_last_written = scaled;
+    *o_scaled = scaled;
     return true;
 }
 
@@ -351,6 +343,11 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     // this even when `target` has been forced back to 1.0.
     const float want = static_cast<float>(setting) / static_cast<float>(kFovDefault);
     float target = want;
+
+    // Whether the slider also applies to story cutscenes. Read once, used by the exclusion below
+    // and by the cutscene scaling further down.
+    bool cutscene_on = false;
+    svc_config->get_bool(ctx, g_cutscene, &cutscene_on);
     bool snap = false;  // true: jump to the target instead of easing
 
     // The flow's frame stamp is refreshed here, where the camera's frame counter is available.
@@ -394,15 +391,13 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
 
             if (demo != 0) {
                 // Scripted story cutscenes (JStudio demos): 0 when none is active.
-                //
-                // While a demo camera exists, camera_execute() never takes its FOV from
-                // dCamera->Fovy() - it keeps whatever fopCamM already held, which is the value
-                // written on the last gameplay frame. So a scaled mFovy would be frozen into the
-                // cutscene as an unintended wide shot. Release the slider here; the demo camera's
-                // own FOV is scaled below instead, and only when the cutscene option is on.
-                // Snapped, not eased: one scaled frame is enough to freeze into fopCamM.
-                target = 1.0f;
-                snap = true;
+                // The slider applies to cutscenes only when the cutscene option is on; otherwise
+                // the game's own framing is left alone, released at once so a cutscene never
+                // inherits a widened value from the frame before it.
+                if (!cutscene_on) {
+                    target = 1.0f;
+                    snap = true;
+                }
             } else if (dComIfGp_event_runCheck() &&
                        (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
                         is_auru(dComIfGp_event_getTalkPartner()) ||
@@ -436,22 +431,27 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     //
     // The multiplier is `want`, not `g_scale`: the demo branch above snapped g_scale to 1.0 to keep
     // the widened value out of fopCamM, so g_scale is 1 here by design and would scale nothing.
-    bool cutscene_on = false;
-    svc_config->get_bool(ctx, g_cutscene, &cutscene_on);
     if (demo != 0 && cutscene_on) {
-        if (scale_demo_fovy(want, static_cast<float>(cam->mViewCache.mFovy)) && !g_demo_view_logged) {
+        // Nothing is written to the demo camera. The slider is left on for cutscenes above, so the
+        // normal mFovy write at the bottom of this hook does the work: eventCamera() has already
+        // filled mViewCache.mFovy from the script this frame, Run() copied it into mFovy, and
+        // camera_execute() uses mViewCache again after Run(). Writing back into the demo camera is
+        // what caused the compounding, because the next frame's eventCamera() copies it straight
+        // back into mViewCache (26.3 -> 39.4 -> 59.1 -> 88.6 -> 133 -> clamped 150).
+        const float base_fovy = static_cast<float>(cam->mViewCache.mFovy);
+        float cutscene_fovy = 0.0f;
+        if (scale_demo_fovy(want, base_fovy, &cutscene_fovy) && !g_demo_view_logged) {
             g_demo_view_logged = true;
             char msg[128];
             snprintf(msg, sizeof(msg),
-                     "FOV Slider: cutscene, scaling demo camera FOV %.1f x %.2f",
-                     static_cast<double>(g_demo_base_fovy), static_cast<double>(want));
+                     "FOV Slider: cutscene, scaling demo camera FOV %.1f x %.2f -> %.1f",
+                     static_cast<double>(base_fovy), static_cast<double>(want),
+                     static_cast<double>(cutscene_fovy));
             svc_log->info(ctx, msg);
         }
     } else {
-        // Off, or no cutscene: forget the remembered shot so the next one starts from the game's
-        // own value. Nothing is written to the demo camera, so the script's framing stands.
-        g_demo_base_fovy = -1.0f;
-        g_demo_last_written = -1.0f;
+        // Off, or no cutscene. Nothing is written to the demo camera, so the script's framing
+        // stands; the flag only re-arms the log line for the next cutscene.
         g_demo_view_logged = false;
     }
 
