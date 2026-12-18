@@ -105,6 +105,13 @@ constexpr uint32_t kTransitionUpdates = 12;
 // Below this distance from 1.0 the multiplier counts as "off" and nothing is written.
 constexpr float kScaleEpsilon = 0.002f;
 
+// How far the game's own FOV must move in one camera update to count as a jump rather than its
+// normal easing, and how much of the remaining distance we cover per update when sliding to it.
+// 0.25 per update settles in about a tenth of a second and is gentle enough to read as a settle
+// rather than a cut.
+constexpr float kGameFovJump = 3.0f;
+constexpr float kGameFovEase = 0.25f;
+
 // An exclusion must hold this many camera updates before it takes effect, and then be gone for
 // kExcludeReleaseUpdates before it stops. Entering late and leaving later is what kills a dip:
 // without the release side, a blip that outlives the debounce by one update still drops the FOV all
@@ -198,6 +205,14 @@ bool g_trace_evcam = false;
 // scaling and what we wrote, and put the game's value back at the start of the next camera update.
 float g_pre_scale_fovy = 0.0f;
 float g_scaled_fovy = 0.0f;
+
+// The game's own FOV as seen on the last camera update, and the smoothed value actually used.
+// The game sets mViewCache.mFovy abruptly in several places (Reset(), popInfo(), room loads,
+// event recovery), and multiplying an abrupt value by our multiplier makes the rendered FOV jump
+// by that same abrupt step. We ease toward the game's value instead, so a room change or the end
+// of a cutscene never produces a visible snap - the FOV just settles.
+float g_game_fovy = 0.0f;
+bool g_game_fovy_valid = false;
 bool g_scale_pending = false;
 
 // True while a shop's flow ran within the last few frames.
@@ -286,19 +301,6 @@ HookAction on_camera_run_pre(ModContext*, void* args, void*, void*) {
         }
     }
     return HOOK_CONTINUE;
-}
-
-// Runs at the end of every dCamera_c::Run(). Run() calls runEventRecoveryTrans() after bumpCheck,
-// and that blends mFovy toward the FOV saved before an event for a few frames, overwriting the
-// value the bumpCheck hook wrote. Put the scaled value back so the FOV does not snap to the
-// game's own for a moment when an event ends. g_scale_pending is still true here (it is cleared by
-// the next frame's pre-hook), so the undo bookkeeping is left alone.
-// Post-hooks return void (HookPostFn), not HookAction: there is no flow to stop after the fact.
-void on_camera_run_post(ModContext*, void* args, void*, void*) {
-    auto* cam = mods::arg<dCamera_c*>(args, 0);
-    if (cam != nullptr && g_scale_pending) {
-        cam->mFovy = static_cast<f32>(g_scaled_fovy);
-    }
 }
 
 // Runs right before dCamera_c::bumpCheck(), i.e. right after `mFovy = mViewCache.mFovy`.
@@ -445,11 +447,15 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
 
     const float target = excluded ? 1.0f : want;
 
-    // A new stage starts from where the game wants it, with no visible slide across the load.
+    // A new stage resets the game's own FOV reference: the value the new stage starts with is not a
+    // jump away from the old one, it is simply a different place. The multiplier still eases, so the
+    // load never shows a slide and never shows a cut either.
     if (stage_changed) {
-        g_scale = g_scale_from = g_scale_to = target;
-        g_transition_active = false;
+        g_game_fovy_valid = false;
+        g_scale_from = g_scale;
+        g_scale_to = target;
         g_transition_elapsed = 0;
+        g_transition_active = abs_f(target - g_scale) > kScaleEpsilon;
     }
 
     // Start a transition whenever the target moves, from wherever the multiplier is right now.
@@ -480,9 +486,22 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         return HOOK_CONTINUE;
     }
 
-    // Scale the game's own FOV. Write ONLY mFovy: mViewCache.mFovy is the game's easing state and
+    // The game's own FOV, eased. A change of more than kGameFovJump counts as the game jumping its
+    // value (a room load, Reset(), a cutscene restoring a saved view) rather than its normal slow
+    // easing, and we slide to the new value over a few updates instead of snapping to it.
+    const float raw = static_cast<float>(cam->mViewCache.mFovy);
+    if (!g_game_fovy_valid || abs_f(raw - g_game_fovy) > kGameFovJump) {
+        g_game_fovy_valid = true;
+        // Start from the old value and ease toward the new one, unless this is the first update.
+        if (abs_f(g_game_fovy) < 0.001f) {
+            g_game_fovy = raw;
+        }
+    }
+    g_game_fovy += (raw - g_game_fovy) * kGameFovEase;
+
+    // Scale the eased FOV. Write ONLY mFovy: mViewCache.mFovy is the game's easing state and
     // must stay the game's.
-    float scaled = static_cast<float>(cam->mViewCache.mFovy) * g_scale;
+    float scaled = g_game_fovy * g_scale;
     if (scaled < kHardMinFov) scaled = kHardMinFov;
     if (scaled > kHardMaxFov) scaled = kHardMaxFov;
     g_pre_scale_fovy = static_cast<float>(cam->mFovy);
@@ -544,6 +563,8 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     g_scale_pending = false;
     g_scale_from = 1.0f;
     g_scale_to = 1.0f;
+    g_game_fovy = 0.0f;
+    g_game_fovy_valid = false;
     g_transition_elapsed = 0;
     g_transition_active = false;
     g_shop_ever_seen = false;
@@ -556,11 +577,6 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         svc_log->warn(mod_ctx,
                       "FOV Slider: could not hook dCamera_c::Run; the FOV may jump briefly after "
                       "an event");
-    }
-    if (mods::hook::add_post<CameraRun>(on_camera_run_post) != MOD_OK) {
-        svc_log->warn(mod_ctx,
-                      "FOV Slider: could not post-hook dCamera_c::Run; the FOV may snap back for "
-                      "a moment after an event");
     }
     g_shop_hook_ok = mods::hook::add_pre<ShopProcess>(on_shop_process_pre) == MOD_OK;
     if (!g_shop_hook_ok) {
