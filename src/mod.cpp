@@ -119,6 +119,46 @@ bool g_demo_view_logged = false;
 // (heads stay where they were) and opens the view horizontally; the letterbox is a scissor rectangle
 // that widezoom_correction() only rewrites when isWideZoom() is on, so the bars are untouched.
 // Returns true when a demo camera was found and scaled.
+// Cutscene FOV is only ever changed in whole steps of 1.5x: 1.0, 1.5, 2.25, ... The slider's own
+// multiplier is rounded to the nearest such step, so a cutscene never gets an odd factor like 1.25.
+// Below 1.0 the same steps go the other way (1/1.5, 1/2.25). Worked out with a plain loop rather
+// than <cmath>: MSVC 14.52 fails to compile that header (same reason this file has no <chrono>).
+float quantise_to_step_of_1_5(float i_scale) {
+    if (i_scale <= 0.0f) {
+        return 1.0f;
+    }
+    constexpr float kStep = 1.5f;
+    float step = 1.0f;
+    int n = 0;
+    if (i_scale >= 0.5f * (1.0f + kStep)) {
+        // upward: walk to the nearest 1.5^n step
+        while (step < 1.0e6f) {
+            const float next = step * kStep;
+            const float mid = 0.5f * (step + next);
+            if (i_scale < mid - 1.0e-4f) {
+                break;   // exactly on the midpoint rounds up
+            }
+            step = next;
+            ++n;
+        }
+        return step;
+    }
+    if (i_scale >= 1.0f) {
+        return 1.0f;   // between 1.0 and the midpoint: the nearest step is 1.0
+    }
+    // downward: 1/1.5, 1/2.25, ...
+    while (step > 1.0e-6f) {
+        const float prev = step / kStep;
+        const float mid = 0.5f * (step + prev);
+        if (i_scale > mid + 1.0e-4f) {
+            break;   // exactly on the midpoint rounds up
+        }
+        step = prev;
+        ++n;
+    }
+    return step;
+}
+
 bool scale_demo_fovy(float i_scale, float i_base_fovy, float* o_scaled) {
     if (dDemo_c::getMode() == 0) {
         return false;
@@ -439,13 +479,19 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         // what caused the compounding, because the next frame's eventCamera() copies it straight
         // back into mViewCache (26.3 -> 39.4 -> 59.1 -> 88.6 -> 133 -> clamped 150).
         const float base_fovy = static_cast<float>(cam->mViewCache.mFovy);
+        // Cutscenes only ever step by 1.5x. Snap the multiplier to the nearest such step and let
+        // the write at the bottom of this hook use it, so the rendered FOV is that step and not
+        // the slider's own odd factor (1.25 and so on).
+        const float cutscene_step = quantise_to_step_of_1_5(want);
+        g_scale = cutscene_step;
         float cutscene_fovy = 0.0f;
-        if (scale_demo_fovy(want, base_fovy, &cutscene_fovy) && !g_demo_view_logged) {
+        if (scale_demo_fovy(cutscene_step, base_fovy, &cutscene_fovy) && !g_demo_view_logged) {
             g_demo_view_logged = true;
             char msg[128];
             snprintf(msg, sizeof(msg),
-                     "FOV Slider: cutscene, scaling demo camera FOV %.1f x %.2f -> %.1f",
-                     static_cast<double>(base_fovy), static_cast<double>(want),
+                     "FOV Slider: cutscene FOV %.1f, step x%.3f (slider %d -> x%.2f, rounded) -> %.1f",
+                     static_cast<double>(base_fovy), static_cast<double>(cutscene_step),
+                     static_cast<int>(setting), static_cast<double>(want),
                      static_cast<double>(cutscene_fovy));
             svc_log->info(ctx, msg);
         }
