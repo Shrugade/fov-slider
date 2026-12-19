@@ -201,39 +201,11 @@ bool g_demo_view_logged = false;
 // (heads stay where they were) and opens the view horizontally; the letterbox is a scissor rectangle
 // that widezoom_correction() only rewrites when isWideZoom() is on, so the bars are untouched.
 // Returns true when a demo camera was found and scaled.
-// Cutscene FOV steps, snapped to a short ladder so a shot never gets an odd factor.
-// The slider's own multiplier, snapped to a short ladder so a shot never gets an odd factor.
-float cutscene_step(float i_scale) {
-    // 1.05 is the top rung: in cutscenes even slider 90 only opens the shot by 5%.
-    static constexpr float kUp[] = {1.0f, 1.05f};
-    constexpr int kCount = 2;
-
-    if (i_scale >= 1.0f) {
-        float best = kUp[0];
-        float best_dist = i_scale - kUp[0];
-        for (int i = 1; i < kCount; ++i) {
-            const float d = i_scale - kUp[i];
-            const float dist = d < 0.0f ? -d : d;
-            if (dist < best_dist) {
-                best = kUp[i];
-                best_dist = dist;
-            }
-        }
-        return best;
-    }
-    float best = 1.0f;
-    float best_dist = 1.0f - i_scale;
-    for (int i = 1; i < kCount; ++i) {
-        const float step = 1.0f / kUp[i];
-        const float d = i_scale - step;
-        const float dist = d < 0.0f ? -d : d;
-        if (dist < best_dist) {
-            best = step;
-            best_dist = dist;
-        }
-    }
-    return best;
-}
+// Cutscene multiplier, set directly by the "Cutscene field of view" setting: 100 = the game's own
+// framing (off), 125 = the shot opened by 25%. Stored as a whole percent.
+constexpr int64_t kCutScaleMin = 100;
+constexpr int64_t kCutScaleMax = 125;
+constexpr int64_t kCutScaleDefault = 100;
 
 bool scale_demo_fovy(float i_scale, float i_base_fovy, float* o_scaled) {
     if (dDemo_c::getMode() == 0) {
@@ -264,7 +236,7 @@ bool scale_demo_fovy(float i_scale, float i_base_fovy, float* o_scaled) {
 constexpr uint32_t kShopHoldFrames = 20;
 
 ConfigVarHandle g_fov = 0;  // int, 45..90, 60 = game default
-ConfigVarHandle g_cutscene = 0;  // bool, false = cutscenes keep the game's own FOV
+ConfigVarHandle g_cutscene_scale = 0;  // int, 100..125 percent, 100 = cutscenes keep the game's own FOV
 ConfigVarHandle g_cutscene_limit = 0;  // int, 20..100, shots at or above this FOV are not widened
 bool g_demo_skip_logged = false;
 ConfigVarHandle g_true_fov_var = 0;  // bool, true = slider is literal degrees, no softening
@@ -482,8 +454,12 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
 
     // Whether the slider also applies to story cutscenes. Read once, used by the exclusion below
     // and by the cutscene scaling further down.
-    bool cutscene_on = false;
-    svc_config->get_bool(ctx, g_cutscene, &cutscene_on);
+    int64_t cutscene_pct = kCutScaleDefault;
+    svc_config->get_int(ctx, g_cutscene_scale, &cutscene_pct);
+    if (cutscene_pct < kCutScaleMin) cutscene_pct = kCutScaleMin;
+    if (cutscene_pct > kCutScaleMax) cutscene_pct = kCutScaleMax;
+    const bool cutscene_on = cutscene_pct > kCutScaleMin;
+    const float cutscene_mult = static_cast<float>(cutscene_pct) / 100.0f;
     svc_config->get_bool(ctx, g_true_fov_var, &g_true_fov);
     {
         int64_t softening = kSoftDefault;
@@ -607,8 +583,8 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         // back out of the demo camera, so the value written cannot become the next base (that is
         // what climbed 26.3 -> 39.4 -> 59.1 -> 88.6 -> 133 -> clamped 150 across cutscenes).
         const float base_fovy = static_cast<float>(cam->mViewCache.mFovy);
-        // The slider's multiplier is snapped to the ladder above, then faded out as the shot's own
-        // FOV approaches the cutscene widening limit (see kCutLimitDefault).
+        // The cutscene setting's multiplier, faded out as the shot's own FOV approaches the
+        // cutscene widening limit (see kCutLimitDefault).
         int64_t limit = kCutLimitDefault;
         svc_config->get_int(ctx, g_cutscene_limit, &limit);
         if (limit < kCutLimitMin) limit = kCutLimitMin;
@@ -619,7 +595,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
             if (fade < 0.0f) fade = 0.0f;
             if (fade > 1.0f) fade = 1.0f;
         }
-        const float step = 1.0f + (cutscene_step(want) - 1.0f) * fade;
+        const float step = 1.0f + (cutscene_mult - 1.0f) * fade;
         g_scale = step;
         float cutscene_fovy = 0.0f;
         if (abs_f(step - 1.0f) < kScaleEpsilon) {
@@ -643,10 +619,9 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
                 g_demo_view_logged = true;
                 char msg[128];
                 snprintf(msg, sizeof(msg),
-                         "FOV Slider: cutscene FOV %.1f, step x%.3f (slider %d -> x%.2f, rounded) -> %.1f",
+                         "FOV Slider: cutscene FOV %.1f, x%.3f (setting x%.2f) -> %.1f",
                          static_cast<double>(base_fovy), static_cast<double>(step),
-                         static_cast<int>(setting), static_cast<double>(want),
-                         static_cast<double>(cutscene_fovy));
+                         static_cast<double>(cutscene_mult), static_cast<double>(cutscene_fovy));
                 svc_log->info(ctx, msg);
             }
         }
@@ -719,15 +694,20 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     svc_ui->pane_add_section(mod_ctx, panel, "Cutscenes");
 
     UiControlDesc cutscene = UI_CONTROL_DESC_INIT;
-    cutscene.kind = UI_CONTROL_TOGGLE;
-    cutscene.label = "Apply to cutscenes";
+    cutscene.kind = UI_CONTROL_NUMBER;
+    cutscene.label = "Cutscene field of view";
     cutscene.help_rml =
-        "Off by default. When on, the field of view above also applies to story cutscenes. "
-        "Cutscenes render from their own camera, so this scales that camera's vertical field "
-        "of view: the vertical framing is kept and the extra view opens sideways inside the "
-        "same letterbox. Off leaves every cutscene exactly as the game framed it.";
+        "100 to 125 percent, default 100. How much wider story cutscenes are shown: 100 leaves "
+        "every cutscene exactly as the game framed it, 105 opens each shot by 5 percent, 125 by "
+        "25 percent. Cutscenes render from their own camera, so this scales that camera's "
+        "vertical field of view: the vertical framing is kept and the extra view opens sideways "
+        "inside the same letterbox. Independent of the Field of View setting above.";
     cutscene.binding = UI_BINDING_CONFIG_VAR;
-    cutscene.config_var = g_cutscene;
+    cutscene.config_var = g_cutscene_scale;
+    cutscene.min = kCutScaleMin;
+    cutscene.max = kCutScaleMax;
+    cutscene.step = 1;
+    cutscene.suffix = "%";
     svc_ui->pane_add_control(mod_ctx, panel, &cutscene, nullptr);
 
     UiControlDesc cut_limit = UI_CONTROL_DESC_INIT;
@@ -737,7 +717,7 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
         "20 to 100, default 40. Cutscene shots whose own field of view is at or above this are "
         "left exactly as the game framed them, because widening a wide shot can reveal characters "
         "the cutscene placed just off screen. Lower it if you still see things that should not be "
-        "there; 100 turns the limit off. Only used when Apply to cutscenes is on.";
+        "there; 100 turns the limit off. Only used when Cutscene field of view is above 100.";
     cut_limit.binding = UI_BINDING_CONFIG_VAR;
     cut_limit.config_var = g_cutscene_limit;
     cut_limit.min = kCutLimitMin;
@@ -810,11 +790,11 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     }
 
     ConfigVarDesc cutscene = CONFIG_VAR_DESC_INIT;
-    cutscene.name = "cutscene_fov";
-    cutscene.type = CONFIG_VAR_BOOL;
-    cutscene.default_bool = false;
-    if (svc_config->register_var(mod_ctx, &cutscene, &g_cutscene) != MOD_OK) {
-        return mods::set_error(error, MOD_ERROR, "failed to register cutscene_fov setting");
+    cutscene.name = "cutscene_scale";
+    cutscene.type = CONFIG_VAR_INT;
+    cutscene.default_int = kCutScaleDefault;
+    if (svc_config->register_var(mod_ctx, &cutscene, &g_cutscene_scale) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register cutscene_scale setting");
     }
 
     ConfigVarDesc cut_limit_desc = CONFIG_VAR_DESC_INIT;
