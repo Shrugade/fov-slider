@@ -77,7 +77,11 @@ DEFINE_HOOK(&dCamera_c::Run, CameraRun);
 namespace {
 
 constexpr int64_t kFovMin = 45;
-constexpr int64_t kFovMax = 90;
+// The top of the slider is 120, not 90: on a 16:9 screen the field of view the game renders is
+// vertical, so the horizontal extent shrinks as the aspect narrows. A 2.5:1 window at 90 already
+// shows about 137 degrees across; to get that same width on a 16:9 screen needs a vertical FOV of
+// about 110. Raising the slider only ever shows more, it never crops the top and bottom.
+constexpr int64_t kFovMax = 120;
 constexpr int64_t kFovDefault = 60;  // the value that means "the game's own FOV"
 
 // Final safety clamp so a bad value can never produce a degenerate projection.
@@ -526,7 +530,7 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     fov.kind = UI_CONTROL_NUMBER;
     fov.label = "Field of View";
     fov.help_rml =
-        "45 to 90. 60 is the game's own field of view. Lower zooms in, higher zooms out, "
+        "45 to 120. 60 is the game's own field of view. Lower zooms in, higher zooms out, "
         "scaled from whatever the game uses in each room. Shops and conversations use the "
         "game's view.";
     fov.binding = UI_BINDING_CONFIG_VAR;
