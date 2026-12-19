@@ -557,8 +557,16 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
                     // A character in the shot has just stopped moving. The game parked it for the
                     // shot's own framing; at a wider FOV that pose reads badly, so hold the slider
                     // off until it moves again.
+                    //
+                    // Releasing mFovy alone does nothing here: camera_execute() reads the demo
+                    // camera's own FOV and never mFovy while a demo exists. The demo camera has to
+                    // be set back to the game's FOV for the render to follow.
                     target = 1.0f;
                     snap = true;
+                    dDemo_camera_c* demo_cam = dDemo_c::getCamera();
+                    if (demo_cam != nullptr) {
+                        demo_cam->JSGSetProjectionFovy(static_cast<float>(cam->mViewCache.mFovy));
+                    }
                     if (!g_park_logged) {
                         g_park_logged = true;
                         svc_log->info(ctx,
@@ -599,29 +607,35 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     //
     // The multiplier is `want`, not `g_scale`: the demo branch above snapped g_scale to 1.0 to keep
     // the widened value out of fopCamM, so g_scale is 1 here by design and would scale nothing.
-    if (demo != 0 && cutscene_on) {
-        // Nothing is written to the demo camera. The slider is left on for cutscenes above, so the
-        // normal mFovy write at the bottom of this hook does the work: eventCamera() has already
-        // filled mViewCache.mFovy from the script this frame, Run() copied it into mFovy, and
-        // camera_execute() uses mViewCache again after Run(). Writing back into the demo camera is
-        // what caused the compounding, because the next frame's eventCamera() copies it straight
-        // back into mViewCache (26.3 -> 39.4 -> 59.1 -> 88.6 -> 133 -> clamped 150).
+    if (demo != 0 && cutscene_on && !(park_guard_on && g_park_hold > 0)) {
+        // Cutscenes render from the demo camera's own FOV: camera_execute() takes fovy from
+        // demoCamera->getFovy() and never looks at mFovy while a demo exists. So the scaled value
+        // has to be written into the demo camera - writing mFovy here changes nothing on screen.
+        //
+        // The base is still mViewCache.mFovy, the game's own value for this frame. It is never read
+        // back out of the demo camera, so the value written cannot become the next base (that is
+        // what climbed 26.3 -> 39.4 -> 59.1 -> 88.6 -> 133 -> clamped 150 across cutscenes).
         const float base_fovy = static_cast<float>(cam->mViewCache.mFovy);
-        // Cutscenes only ever step by 1.5x. Snap the multiplier to the nearest such step and let
-        // the write at the bottom of this hook use it, so the rendered FOV is that step and not
-        // the slider's own odd factor (1.25 and so on).
+        // Cutscenes only ever step by 1.5x: the slider's own multiplier is snapped to the nearest
+        // whole 1.5 step, so a shot never gets an odd factor like 1.25.
         const float cutscene_step = quantise_to_step_of_1_5(want);
         g_scale = cutscene_step;
         float cutscene_fovy = 0.0f;
-        if (scale_demo_fovy(cutscene_step, base_fovy, &cutscene_fovy) && !g_demo_view_logged) {
-            g_demo_view_logged = true;
-            char msg[128];
-            snprintf(msg, sizeof(msg),
-                     "FOV Slider: cutscene FOV %.1f, step x%.3f (slider %d -> x%.2f, rounded) -> %.1f",
-                     static_cast<double>(base_fovy), static_cast<double>(cutscene_step),
-                     static_cast<int>(setting), static_cast<double>(want),
-                     static_cast<double>(cutscene_fovy));
-            svc_log->info(ctx, msg);
+        if (scale_demo_fovy(cutscene_step, base_fovy, &cutscene_fovy)) {
+            dDemo_camera_c* demo_cam = dDemo_c::getCamera();
+            if (demo_cam != nullptr) {
+                demo_cam->JSGSetProjectionFovy(cutscene_fovy);
+            }
+            if (!g_demo_view_logged) {
+                g_demo_view_logged = true;
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "FOV Slider: cutscene FOV %.1f, step x%.3f (slider %d -> x%.2f, rounded) -> %.1f",
+                         static_cast<double>(base_fovy), static_cast<double>(cutscene_step),
+                         static_cast<int>(setting), static_cast<double>(want),
+                         static_cast<double>(cutscene_fovy));
+                svc_log->info(ctx, msg);
+            }
         }
     } else {
         // Off, or no cutscene. Nothing is written to the demo camera, so the script's framing
