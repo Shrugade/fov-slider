@@ -108,9 +108,20 @@ constexpr float kRadToDeg = 180.0f / kPi;
 constexpr float kSoftKneeFov = 75.0f;  // below this the scaled FOV is used as is
 constexpr float kSoftCeilFov = 100.0f;  // the scaled FOV approaches this and never passes it
 
+// "True FOV" option: when on, the slider is plain degrees again (60 x 2.0 = 120) with none of the
+// tangent scaling or soft cap above, at the cost of heavy stretching at the screen edges. Refreshed
+// from the config once per camera update in on_bump_check_pre.
+bool g_true_fov = false;
+
 float scale_fovy_tangent(float base_fovy_deg, float scale) {
     if (base_fovy_deg <= 1.0f || base_fovy_deg >= 175.0f) {
         return base_fovy_deg;
+    }
+    if (g_true_fov) {
+        float linear = base_fovy_deg * scale;
+        if (linear < kHardMinFov) linear = kHardMinFov;
+        if (linear > kHardMaxFov) linear = kHardMaxFov;
+        return linear;
     }
     const float half_rad = (base_fovy_deg * 0.5f) * kDegToRad;
     float result = std::atan(std::tan(half_rad) * scale) * 2.0f * kRadToDeg;
@@ -221,6 +232,7 @@ constexpr uint32_t kShopHoldFrames = 20;
 
 ConfigVarHandle g_fov = 0;  // int, 45..90, 60 = game default
 ConfigVarHandle g_cutscene = 0;  // bool, false = cutscenes keep the game's own FOV
+ConfigVarHandle g_true_fov_var = 0;  // bool, true = slider is literal degrees, no softening
 
 // True while the title menu actor is in the stage: the title screen keeps the game's own FOV.
 bool g_title_view_logged = false;
@@ -420,6 +432,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     // and by the cutscene scaling further down.
     bool cutscene_on = false;
     svc_config->get_bool(ctx, g_cutscene, &cutscene_on);
+    svc_config->get_bool(ctx, g_true_fov_var, &g_true_fov);
     bool snap = false;  // true: jump to the target instead of easing
 
     // The flow's frame stamp is refreshed here, where the camera's frame counter is available.
@@ -582,6 +595,17 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     fov.suffix = "\xC2\xB0";  // degree sign (UTF-8)
     svc_ui->pane_add_control(mod_ctx, panel, &fov, nullptr);
 
+    UiControlDesc true_fov = UI_CONTROL_DESC_INIT;
+    true_fov.kind = UI_CONTROL_TOGGLE;
+    true_fov.label = "True field of view";
+    true_fov.help_rml =
+        "Off by default. When on, the slider is literal degrees: 120 gives a 120 degree "
+        "vertical view when the game's own is 60. Nothing is softened, so the edges of the "
+        "screen stretch heavily at high values. Off keeps the wide end gentler.";
+    true_fov.binding = UI_BINDING_CONFIG_VAR;
+    true_fov.config_var = g_true_fov_var;
+    svc_ui->pane_add_control(mod_ctx, panel, &true_fov, nullptr);
+
     svc_ui->pane_add_section(mod_ctx, panel, "Cutscenes");
 
     UiControlDesc cutscene = UI_CONTROL_DESC_INIT;
@@ -618,6 +642,14 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     cutscene.default_bool = false;
     if (svc_config->register_var(mod_ctx, &cutscene, &g_cutscene) != MOD_OK) {
         return mods::set_error(error, MOD_ERROR, "failed to register cutscene_fov setting");
+    }
+
+    ConfigVarDesc true_fov = CONFIG_VAR_DESC_INIT;
+    true_fov.name = "true_fov";
+    true_fov.type = CONFIG_VAR_BOOL;
+    true_fov.default_bool = false;
+    if (svc_config->register_var(mod_ctx, &true_fov, &g_true_fov_var) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register true_fov setting");
     }
 
     UiModsPanelDesc panel = UI_MODS_PANEL_DESC_INIT;
