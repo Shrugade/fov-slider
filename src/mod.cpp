@@ -172,19 +172,25 @@ float quantise_to_step_of_1_5(float i_scale) {
 struct ParkWatch {
     int index;
     cXyz lastPos;
+    cXyz anchor;       // where this actor was when it was last standing still
     uint16_t stillFrames;
     uint16_t movingFrames;
     bool seen;
+    bool walking;      // has walked far enough to be a real walk, not jitter
 };
 
 constexpr int kParkWatchMax = 32;         // the demo list holds at most 32 actors
-constexpr uint16_t kParkStillFrames = 4;  // frames of no movement that count as stopped
-constexpr uint16_t kParkMovingFrames = 4; // frames of movement that count as walking again
-constexpr uint16_t kParkHoldFrames = 30;  // how long the slider stays off after a stop
-constexpr float kParkMoveEpsilon = 0.02f; // demo units per frame that count as movement
+constexpr uint16_t kParkStillFrames = 8;   // frames of no movement that count as stopped
+constexpr uint16_t kParkMovingFrames = 8;  // frames of movement that count as walking
+constexpr float kParkMoveEpsilon = 0.05f;  // demo units per frame that count as movement
+constexpr float kParkWalkDistance = 40.0f; // how far a character must walk to count as moving
 
 ParkWatch g_park[kParkWatchMax];
 uint16_t g_park_hold = 0;
+
+// The demo camera object is made anew for every camera cut (dDemo_object_c::createCamera), so its
+// pointer is the shot's identity. A parked character holds the FOV off for the rest of THAT shot.
+const dDemo_camera_c* g_park_shot = nullptr;
 
 // Forget every tracked actor and any hold in progress.
 void park_watch_reset() {
@@ -201,11 +207,20 @@ void park_watch_reset() {
     g_park_hold = 0;
 }
 
-// True while a character in the current cutscene has just stopped moving.
+// True for the rest of the current shot once a character in it has stopped moving.
 bool park_hold_active() {
     dDemo_object_c* object = dDemo_c::m_object;
     if (object == nullptr || dDemo_c::getMode() == 0) {
         return false;
+    }
+
+    // A new camera cut is a new shot: forget the last one entirely, so a park in one shot does not
+    // carry into the next and the camera never flashes.
+    const dDemo_camera_c* shot = dDemo_c::getCamera();
+    if (shot != g_park_shot) {
+        g_park_shot = shot;
+        park_watch_reset();
+        g_park_hold = 0;
     }
 
     bool stopped = false;
@@ -235,8 +250,10 @@ bool park_hold_active() {
                     slot->seen = true;
                     slot->index = a;
                     slot->lastPos = pos;
+                    slot->anchor = pos;
                     slot->stillFrames = 0;
                     slot->movingFrames = 0;
+                    slot->walking = false;
                     break;
                 }
             }
@@ -250,24 +267,24 @@ bool park_hold_active() {
         if (moved.abs() > kParkMoveEpsilon) {
             slot->movingFrames++;
             slot->stillFrames = 0;
+            // A real walk covers real ground; jitter of a few centimetres does not.
+            if ((pos - slot->anchor).abs() > kParkWalkDistance) {
+                slot->walking = true;
+            }
         } else {
             slot->stillFrames++;
-            // Was being walked and has just come to a stop: the pose the game framed for.
-            if (slot->stillFrames >= kParkStillFrames &&
-                slot->movingFrames >= kParkMovingFrames) {
+            // Was walking and has now come to a stop: this is the freeze the shot was framed for.
+            if (slot->walking && slot->stillFrames >= kParkStillFrames) {
                 stopped = true;
+                slot->walking = false;
+                slot->anchor = pos;
                 slot->movingFrames = 0;
             }
         }
     }
 
     if (stopped) {
-        g_park_hold = kParkHoldFrames;
-    } else if (g_park_hold > 0) {
-        g_park_hold--;
-        if (g_park_hold == 0) {
-            g_park_logged = false;   // re-arm for the next park in this cutscene
-        }
+        g_park_hold = 1;
     }
     return g_park_hold > 0;
 }
