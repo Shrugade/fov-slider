@@ -102,11 +102,26 @@ constexpr float kRadToDeg = 180.0f / kPi;
 //   1. The multiplier scales the TANGENT of the half-angle (the size of the image plane), not the
 //      angle in degrees. Linear degrees overshoot: 60 x 2.0 = 120 deg, while doubling the plane
 //      gives about 98 deg. The slider still feels like "x times wider", with far less stretch.
-//   2. Above kSoftKneeFov the result is compressed smoothly (tanh) toward kSoftCeilFov, so the top
-//      of the slider flattens out instead of hitting a hard clamp. Tune these two to taste:
-//      raise them for a wider view, lower them for less edge stretch.
-constexpr float kSoftKneeFov = 75.0f;  // below this the scaled FOV is used as is
-constexpr float kSoftCeilFov = 100.0f;  // the scaled FOV approaches this and never passes it
+//   2. Above g_soft_knee the result is compressed smoothly (tanh) toward g_soft_ceil, so the top
+//      of the slider flattens out instead of hitting a hard clamp. The player tunes both through
+//      the "Wide-angle softening" setting: more softening lowers them, less raises them.
+//
+// Both numbers now come from the "Wide-angle softening" setting (0-100, default 50), refreshed once
+// per camera update by apply_softening(). 0 is nearly off (knee 90, ceiling 120), 50 is the
+// original tuning (knee 75, ceiling 100), 100 is strongest (knee 60, ceiling 80).
+constexpr int64_t kSoftMin = 0;
+constexpr int64_t kSoftMax = 100;
+constexpr int64_t kSoftDefault = 50;
+float g_soft_knee = 75.0f;   // below this the scaled FOV is used as is
+float g_soft_ceil = 100.0f;  // the scaled FOV approaches this and never passes it
+
+void apply_softening(int64_t percent) {
+    if (percent < kSoftMin) percent = kSoftMin;
+    if (percent > kSoftMax) percent = kSoftMax;
+    const float s = static_cast<float>(percent) / 100.0f;
+    g_soft_knee = 90.0f - 30.0f * s;
+    g_soft_ceil = 120.0f - 40.0f * s;
+}
 
 // "True FOV" option: when on, the slider is plain degrees again (60 x 2.0 = 120) with none of the
 // tangent scaling or soft cap above, at the cost of heavy stretching at the screen edges. Refreshed
@@ -126,9 +141,9 @@ float scale_fovy_tangent(float base_fovy_deg, float scale) {
     const float half_rad = (base_fovy_deg * 0.5f) * kDegToRad;
     float result = std::atan(std::tan(half_rad) * scale) * 2.0f * kRadToDeg;
     // Only compress when widening; zooming in is never stretched.
-    if (scale > 1.0f && result > kSoftKneeFov) {
-        const float range = kSoftCeilFov - kSoftKneeFov;
-        result = kSoftKneeFov + range * std::tanh((result - kSoftKneeFov) / range);
+    if (scale > 1.0f && result > g_soft_knee) {
+        const float range = g_soft_ceil - g_soft_knee;
+        result = g_soft_knee + range * std::tanh((result - g_soft_knee) / range);
     }
     if (result < kHardMinFov) result = kHardMinFov;
     if (result > kHardMaxFov) result = kHardMaxFov;
@@ -233,6 +248,7 @@ constexpr uint32_t kShopHoldFrames = 20;
 ConfigVarHandle g_fov = 0;  // int, 45..90, 60 = game default
 ConfigVarHandle g_cutscene = 0;  // bool, false = cutscenes keep the game's own FOV
 ConfigVarHandle g_true_fov_var = 0;  // bool, true = slider is literal degrees, no softening
+ConfigVarHandle g_softening = 0;  // int, 0..100, 50 = default wide-angle softening
 
 // True while the title menu actor is in the stage: the title screen keeps the game's own FOV.
 bool g_title_view_logged = false;
@@ -433,6 +449,11 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     bool cutscene_on = false;
     svc_config->get_bool(ctx, g_cutscene, &cutscene_on);
     svc_config->get_bool(ctx, g_true_fov_var, &g_true_fov);
+    {
+        int64_t softening = kSoftDefault;
+        svc_config->get_int(ctx, g_softening, &softening);
+        apply_softening(softening);
+    }
     bool snap = false;  // true: jump to the target instead of easing
 
     // The flow's frame stamp is refreshed here, where the camera's frame counter is available.
@@ -595,6 +616,20 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     fov.suffix = "\xC2\xB0";  // degree sign (UTF-8)
     svc_ui->pane_add_control(mod_ctx, panel, &fov, nullptr);
 
+    UiControlDesc soft = UI_CONTROL_DESC_INIT;
+    soft.kind = UI_CONTROL_NUMBER;
+    soft.label = "Wide-angle softening";
+    soft.help_rml =
+        "0 to 100, default 50. How much the widest views are held back to limit stretching at "
+        "the screen edges. Higher keeps the edges calmer but caps how wide the view can get; "
+        "0 is almost no softening. Has no effect while True field of view is on.";
+    soft.binding = UI_BINDING_CONFIG_VAR;
+    soft.config_var = g_softening;
+    soft.min = kSoftMin;
+    soft.max = kSoftMax;
+    soft.step = 5;
+    svc_ui->pane_add_control(mod_ctx, panel, &soft, nullptr);
+
     UiControlDesc true_fov = UI_CONTROL_DESC_INIT;
     true_fov.kind = UI_CONTROL_TOGGLE;
     true_fov.label = "True field of view";
@@ -642,6 +677,14 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     cutscene.default_bool = false;
     if (svc_config->register_var(mod_ctx, &cutscene, &g_cutscene) != MOD_OK) {
         return mods::set_error(error, MOD_ERROR, "failed to register cutscene_fov setting");
+    }
+
+    ConfigVarDesc soft_desc = CONFIG_VAR_DESC_INIT;
+    soft_desc.name = "softening";
+    soft_desc.type = CONFIG_VAR_INT;
+    soft_desc.default_int = kSoftDefault;
+    if (svc_config->register_var(mod_ctx, &soft_desc, &g_softening) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register softening setting");
     }
 
     ConfigVarDesc true_fov = CONFIG_VAR_DESC_INIT;
