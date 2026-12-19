@@ -16,6 +16,9 @@
 // multiplier to 1 (the game's own FOV); leaving eases it back to the slider value. Shop rooms and
 // scene changes snap, so a shop is never zoomed out even for a moment.
 //
+// Menu: the mod has its own tab in the top bar of the Dusklight menu (register_menu_tab). Selecting
+// it opens a settings window (window_push) holding the same controls that the MODS panel shows.
+//
 // Build: this file needs the `game` feature. In CMakeLists.txt:
 //
 //     add_mod(fov_slider
@@ -658,6 +661,53 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     return MOD_OK;
 }
 
+// ---- Top-bar menu tab ----------------------------------------------------------------------------
+// The tab in the menu bar only has a label and a callback. Selecting it opens a window whose single
+// tab is filled by the same build_panel() used for the MODS panel, so both places stay identical.
+
+UiMenuTabHandle g_menu_tab = 0;
+UiWindowHandle g_window = 0;
+bool g_window_open = false;
+
+void on_window_closed(ModContext*, UiWindowHandle, void*) {
+    g_window_open = false;
+    g_window = 0;
+}
+
+// UiTabBuildFn: the first UiElementHandle is the pane to add controls to.
+ModResult build_window_tab(ModContext* ctx, UiWindowHandle, UiElementHandle pane, UiElementHandle,
+                           void*, ModError* error) {
+    return build_panel(ctx, pane, nullptr, error);
+}
+
+// UiPressedFn: runs when the menu-bar tab is selected.
+void on_menu_tab_selected(ModContext* ctx, void*) {
+    if (g_window_open) {
+        return;  // already showing
+    }
+    // Static so the descriptors outlive this call in case the UI service keeps pointers to them.
+    static UiTabDesc tab;
+    tab = UiTabDesc{};
+    tab.struct_size = sizeof(UiTabDesc);
+    tab.title = "Field of View";
+    tab.build = build_window_tab;
+
+    static UiWindowDesc win;
+    win = UiWindowDesc{};
+    win.struct_size = sizeof(UiWindowDesc);
+    win.tabs = &tab;
+    win.tab_count = 1;
+    win.on_closed = on_window_closed;
+
+    UiWindowHandle handle = 0;
+    if (svc_ui->window_push(ctx, &win, &handle) == MOD_OK) {
+        g_window = handle;
+        g_window_open = true;
+    } else {
+        svc_log->warn(ctx, "FOV Slider: could not open the settings window");
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -701,6 +751,17 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         return mods::set_error(error, MOD_ERROR, "failed to register settings panel");
     }
 
+    // Top-bar tab. Optional: if it fails the MODS panel above still works.
+    UiMenuTabDesc menu_tab{};
+    menu_tab.struct_size = sizeof(UiMenuTabDesc);
+    menu_tab.label = "FOV";
+    menu_tab.on_selected = on_menu_tab_selected;
+    if (svc_ui->register_menu_tab(mod_ctx, &menu_tab, &g_menu_tab) != MOD_OK) {
+        g_menu_tab = 0;
+        svc_log->warn(mod_ctx,
+                      "FOV Slider: could not add the menu-bar tab; settings are still under MODS");
+    }
+
     ModResult result = mods::hook::add_pre<CameraBumpCheck>(on_bump_check_pre);
     if (result != MOD_OK) {
         return mods::set_error(
@@ -737,6 +798,14 @@ MOD_EXPORT ModResult mod_update(ModError*) { return MOD_OK; }
 
 MOD_EXPORT ModResult mod_shutdown(ModError*) {
     // Hooks and config registrations are removed by the loader.
+    if (g_window_open) {
+        svc_ui->window_close(mod_ctx, g_window);
+        g_window_open = false;
+    }
+    if (g_menu_tab != 0) {
+        svc_ui->unregister_menu_tab(mod_ctx, g_menu_tab);
+        g_menu_tab = 0;
+    }
     return MOD_OK;
 }
 
