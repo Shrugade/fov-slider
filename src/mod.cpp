@@ -192,6 +192,9 @@ constexpr uint32_t kShopHoldFrames = 20;
 ConfigVarHandle g_fov = 0;  // int, 45..90, 60 = game default
 ConfigVarHandle g_cutscene = 0;  // bool, false = cutscenes keep the game's own FOV
 
+// True while the title menu actor is in the stage: the title screen keeps the game's own FOV.
+bool g_title_view_logged = false;
+
 // The multiplier currently applied to the game's FOV (1.0 = the game's own).
 float g_scale = 1.0f;
 
@@ -414,7 +417,17 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
             svc_log->info(ctx, "FOV Slider: left the shop, slider on");
         }
 
-        if (algorithm == kAlgorythmTalk || algorithm == kAlgorythmOneSide) {
+        // The title screen runs in a normal stage behind a 2D menu, with its own camera, so the
+        // slider would otherwise widen it and the cutscene step would scale it. The menu is an
+        // actor; while it exists the game's own framing is left alone.
+        // The title screen is a normal stage behind the 2D menu, with its own demo camera, so the
+        // cutscene step would scale its background. While the title menu actor is in the stage,
+        // the game's own framing is left alone.
+        g_title_view_logged = (fopAcM_SearchByName(fpcNm_TITLE_e) != nullptr);
+        if (g_title_view_logged) {
+            target = 1.0f;
+            snap = true;
+        } else if (algorithm == kAlgorythmTalk || algorithm == kAlgorythmOneSide) {
             // Conversations: the talk camera frames the speakers for its own FOV.
             target = 1.0f;
             if (!g_talk_view_logged) {
@@ -470,7 +483,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     //
     // The multiplier is `want`, not `g_scale`: the demo branch above snapped g_scale to 1.0 to keep
     // the widened value out of fopCamM, so g_scale is 1 here by design and would scale nothing.
-    if (demo != 0 && cutscene_on) {
+    if (demo != 0 && cutscene_on && !g_title_view_logged) {
         // Cutscenes render from the demo camera's own FOV: camera_execute() takes fovy from
         // demoCamera->getFovy() and never looks at mFovy while a demo exists. So the scaled value
         // has to be written into the demo camera - writing mFovy here changes nothing on screen.
