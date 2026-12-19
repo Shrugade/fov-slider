@@ -111,7 +111,6 @@ constexpr int kAlgorythmOneSide = 17;
 
 // Set once the cutscene scaling has been logged for the current cutscene, so the log line does not
 // repeat every update.
-bool g_park_logged = false;
 bool g_demo_view_logged = false;
 
 // Cutscenes: camera_execute() takes the rendered FOV from dDemo_camera_c::mProjFovy when the shot
@@ -120,173 +119,42 @@ bool g_demo_view_logged = false;
 // (heads stay where they were) and opens the view horizontally; the letterbox is a scissor rectangle
 // that widezoom_correction() only rewrites when isWideZoom() is on, so the bars are untouched.
 // Returns true when a demo camera was found and scaled.
-// Cutscene FOV is only ever changed in whole steps of 1.5x: 1.0, 1.5, 2.25, ... The slider's own
-// multiplier is rounded to the nearest such step, so a cutscene never gets an odd factor like 1.25.
-// Below 1.0 the same steps go the other way (1/1.5, 1/2.25). Worked out with a plain loop rather
+// Cutscene FOV only ever changes by one of these steps, so a shot never gets an arbitrary
+// multiplier. The slider's own value picks the nearest one. Worked out with a plain table rather
 // than <cmath>: MSVC 14.52 fails to compile that header (same reason this file has no <chrono>).
-float quantise_to_step_of_1_5(float i_scale) {
-    if (i_scale <= 0.0f) {
-        return 1.0f;
-    }
-    constexpr float kStep = 1.5f;
-    float step = 1.0f;
-    int n = 0;
-    if (i_scale >= 0.5f * (1.0f + kStep)) {
-        // upward: walk to the nearest 1.5^n step
-        while (step < 1.0e6f) {
-            const float next = step * kStep;
-            const float mid = 0.5f * (step + next);
-            if (i_scale < mid - 1.0e-4f) {
-                break;   // exactly on the midpoint rounds up
-            }
-            step = next;
-            ++n;
-        }
-        return step;
-    }
+float quantise_cutscene_step(float i_scale) {
+    // 1.0 is the game's own framing; the rest widen it, and their reciprocals narrow it.
+    static constexpr float kUp[] = {1.0f, 1.1f, 1.2f, 1.25f};
+    constexpr int kCount = 4;
+
     if (i_scale >= 1.0f) {
-        return 1.0f;   // between 1.0 and the midpoint: the nearest step is 1.0
-    }
-    // downward: 1/1.5, 1/2.25, ...
-    while (step > 1.0e-6f) {
-        const float prev = step / kStep;
-        const float mid = 0.5f * (step + prev);
-        if (i_scale > mid + 1.0e-4f) {
-            break;   // exactly on the midpoint rounds up
-        }
-        step = prev;
-        ++n;
-    }
-    return step;
-}
-
-// A character the cutscene has parked looks wrong at a wider lens: the shot was framed for the
-// game's own FOV and the pose was set up for it. Detect that and hold the slider off for it.
-//
-// The actor's own current.pos is NOT the place to look. While a JStudio demo drives a character,
-// d_a_alink_demo.inc:663 chooses the demo's own position (dDemo_actor_c::getTrans()) instead of
-// current.pos, so current.pos sits still for the whole shot and a movement test on it never sees
-// anything move - which is exactly why the first version of this never fired.
-//
-// So the demo's actor list is watched instead: dDemo_c::m_object->mpActors, up to mActorNum.
-struct ParkWatch {
-    int index;
-    cXyz lastPos;
-    cXyz anchor;       // where this actor was when it was last standing still
-    uint16_t stillFrames;
-    uint16_t movingFrames;
-    bool seen;
-    bool walking;      // has walked far enough to be a real walk, not jitter
-};
-
-constexpr int kParkWatchMax = 32;         // the demo list holds at most 32 actors
-constexpr uint16_t kParkStillFrames = 8;   // frames of no movement that count as stopped
-constexpr uint16_t kParkMovingFrames = 8;  // frames of movement that count as walking
-constexpr float kParkMoveEpsilon = 0.05f;  // demo units per frame that count as movement
-constexpr float kParkWalkDistance = 40.0f; // how far a character must walk to count as moving
-
-ParkWatch g_park[kParkWatchMax];
-uint16_t g_park_hold = 0;
-
-// The demo camera object is made anew for every camera cut (dDemo_object_c::createCamera), so its
-// pointer is the shot's identity. A parked character holds the FOV off for the rest of THAT shot.
-const dDemo_camera_c* g_park_shot = nullptr;
-
-// Forget every tracked actor and any hold in progress.
-void park_watch_reset() {
-    for (int i = 0; i < kParkWatchMax; ++i) {
-        ParkWatch& w = g_park[i];
-        w.index = -1;
-        w.lastPos.x = 0.0f;
-        w.lastPos.y = 0.0f;
-        w.lastPos.z = 0.0f;
-        w.stillFrames = 0;
-        w.movingFrames = 0;
-        w.seen = false;
-    }
-    g_park_hold = 0;
-}
-
-// True for the rest of the current shot once a character in it has stopped moving.
-bool park_hold_active() {
-    dDemo_object_c* object = dDemo_c::m_object;
-    if (object == nullptr || dDemo_c::getMode() == 0) {
-        return false;
-    }
-
-    // A new camera cut is a new shot: forget the last one entirely, so a park in one shot does not
-    // carry into the next and the camera never flashes.
-    const dDemo_camera_c* shot = dDemo_c::getCamera();
-    if (shot != g_park_shot) {
-        g_park_shot = shot;
-        park_watch_reset();
-        g_park_hold = 0;
-    }
-
-    bool stopped = false;
-    const int count = object->mActorNum < kParkWatchMax ? object->mActorNum : kParkWatchMax;
-    for (int a = 0; a < count; ++a) {
-        dDemo_actor_c* demo_actor = object->mpActors[a];
-        if (demo_actor == nullptr) {
-            continue;
-        }
-        // Only a character the demo is actually placing can be "parked" by it.
-        if (!demo_actor->checkEnable(dDemo_actor_c::ENABLE_TRANS_e)) {
-            continue;
-        }
-        const cXyz& pos = demo_actor->getTrans();
-
-        ParkWatch* slot = nullptr;
-        for (int i = 0; i < kParkWatchMax; ++i) {
-            if (g_park[i].seen && g_park[i].index == a) {
-                slot = &g_park[i];
-                break;
+        float best = kUp[0];
+        float best_dist = i_scale - kUp[0];
+        for (int i = 1; i < kCount; ++i) {
+            const float dist = i_scale - kUp[i];
+            // distance on either side; pick the nearer step
+            const float d = dist < 0.0f ? -dist : dist;
+            if (d < best_dist) {
+                best = kUp[i];
+                best_dist = d;
             }
         }
-        if (slot == nullptr) {
-            for (int i = 0; i < kParkWatchMax; ++i) {
-                if (!g_park[i].seen) {
-                    slot = &g_park[i];
-                    slot->seen = true;
-                    slot->index = a;
-                    slot->lastPos = pos;
-                    slot->anchor = pos;
-                    slot->stillFrames = 0;
-                    slot->movingFrames = 0;
-                    slot->walking = false;
-                    break;
-                }
-            }
-            if (slot == nullptr) {
-                continue;
-            }
-        }
-
-        const cXyz moved = pos - slot->lastPos;
-        slot->lastPos = pos;
-        if (moved.abs() > kParkMoveEpsilon) {
-            slot->movingFrames++;
-            slot->stillFrames = 0;
-            // A real walk covers real ground; jitter of a few centimetres does not.
-            if ((pos - slot->anchor).abs() > kParkWalkDistance) {
-                slot->walking = true;
-            }
-        } else {
-            slot->stillFrames++;
-            // Was walking and has now come to a stop: this is the freeze the shot was framed for.
-            if (slot->walking && slot->stillFrames >= kParkStillFrames) {
-                stopped = true;
-                slot->walking = false;
-                slot->anchor = pos;
-                slot->movingFrames = 0;
-            }
-        }
+        return best;
     }
 
-    if (stopped) {
-        g_park_hold = 1;
+    // Below 1.0: the reciprocals, nearest one wins.
+    float best = 1.0f;
+    float best_dist = 1.0f - i_scale;
+    for (int i = 1; i < kCount; ++i) {
+        const float step = 1.0f / kUp[i];
+        const float dist = i_scale - step;
+        const float d = dist < 0.0f ? -dist : dist;
+        if (d < best_dist) {
+            best = step;
+            best_dist = d;
+        }
     }
-    return g_park_hold > 0;
+    return best;
 }
 
 bool scale_demo_fovy(float i_scale, float i_base_fovy, float* o_scaled) {
@@ -322,7 +190,6 @@ constexpr uint32_t kShopHoldFrames = 20;
 
 ConfigVarHandle g_fov = 0;  // int, 45..90, 60 = game default
 ConfigVarHandle g_cutscene = 0;  // bool, false = cutscenes keep the game's own FOV
-ConfigVarHandle g_park_guard = 0;  // bool, hold the FOV off when a character just stopped
 
 // The multiplier currently applied to the game's FOV (1.0 = the game's own).
 float g_scale = 1.0f;
@@ -519,8 +386,6 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     // and by the cutscene scaling further down.
     bool cutscene_on = false;
     svc_config->get_bool(ctx, g_cutscene, &cutscene_on);
-    bool park_guard_on = false;
-    svc_config->get_bool(ctx, g_park_guard, &park_guard_on);
     bool snap = false;  // true: jump to the target instead of easing
 
     // The flow's frame stamp is refreshed here, where the camera's frame counter is available.
@@ -570,26 +435,6 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
                 if (!cutscene_on) {
                     target = 1.0f;
                     snap = true;
-                } else if (park_guard_on && park_hold_active()) {
-                    // A character in the shot has just stopped moving. The game parked it for the
-                    // shot's own framing; at a wider FOV that pose reads badly, so hold the slider
-                    // off until it moves again.
-                    //
-                    // Releasing mFovy alone does nothing here: camera_execute() reads the demo
-                    // camera's own FOV and never mFovy while a demo exists. The demo camera has to
-                    // be set back to the game's FOV for the render to follow.
-                    target = 1.0f;
-                    snap = true;
-                    dDemo_camera_c* demo_cam = dDemo_c::getCamera();
-                    if (demo_cam != nullptr) {
-                        demo_cam->JSGSetProjectionFovy(static_cast<float>(cam->mViewCache.mFovy));
-                    }
-                    if (!g_park_logged) {
-                        g_park_logged = true;
-                        svc_log->info(ctx,
-                                      "FOV Slider: parked character in shot - holding FOV at the "
-                                      "game's own until it moves");
-                    }
                 }
             } else if (dComIfGp_event_runCheck() &&
                        (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
@@ -624,7 +469,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     //
     // The multiplier is `want`, not `g_scale`: the demo branch above snapped g_scale to 1.0 to keep
     // the widened value out of fopCamM, so g_scale is 1 here by design and would scale nothing.
-    if (demo != 0 && cutscene_on && !(park_guard_on && g_park_hold > 0)) {
+    if (demo != 0 && cutscene_on) {
         // Cutscenes render from the demo camera's own FOV: camera_execute() takes fovy from
         // demoCamera->getFovy() and never looks at mFovy while a demo exists. So the scaled value
         // has to be written into the demo camera - writing mFovy here changes nothing on screen.
@@ -635,7 +480,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         const float base_fovy = static_cast<float>(cam->mViewCache.mFovy);
         // Cutscenes only ever step by 1.5x: the slider's own multiplier is snapped to the nearest
         // whole 1.5 step, so a shot never gets an odd factor like 1.25.
-        const float cutscene_step = quantise_to_step_of_1_5(want);
+        const float cutscene_step = quantise_cutscene_step(want);
         g_scale = cutscene_step;
         float cutscene_fovy = 0.0f;
         if (scale_demo_fovy(cutscene_step, base_fovy, &cutscene_fovy)) {
@@ -658,11 +503,6 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         // Off, or no cutscene. Nothing is written to the demo camera, so the script's framing
         // stands; the flag only re-arms the log line for the next cutscene.
         g_demo_view_logged = false;
-        if (demo == 0) {
-            // Outside a cutscene nothing is tracked: a new one starts from a clean slate.
-            park_watch_reset();
-            g_park_logged = false;
-        }
     }
 
     // Multiplier is 1: the game's FOV is used untouched, nothing to write.
@@ -715,18 +555,6 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     cutscene.config_var = g_cutscene;
     svc_ui->pane_add_control(mod_ctx, panel, &cutscene, nullptr);
 
-    UiControlDesc park = UI_CONTROL_DESC_INIT;
-    park.kind = UI_CONTROL_TOGGLE;
-    park.label = "Guard parked characters";
-    park.help_rml =
-        "On by default. In cutscenes, when a character near the camera has just walked to a "
-        "mark and stopped, the game framed that pose for its own lens - at a wider field of view "
-        "it reads badly. This holds the field of view at the game's own for a moment when that "
-        "happens, then widens again once the character moves.";
-    park.binding = UI_BINDING_CONFIG_VAR;
-    park.config_var = g_park_guard;
-    svc_ui->pane_add_control(mod_ctx, panel, &park, nullptr);
-
     return MOD_OK;
 }
 
@@ -749,14 +577,6 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     cutscene.default_bool = false;
     if (svc_config->register_var(mod_ctx, &cutscene, &g_cutscene) != MOD_OK) {
         return mods::set_error(error, MOD_ERROR, "failed to register cutscene_fov setting");
-    }
-
-    ConfigVarDesc park = CONFIG_VAR_DESC_INIT;
-    park.name = "cutscene_park_guard";
-    park.type = CONFIG_VAR_BOOL;
-    park.default_bool = true;
-    if (svc_config->register_var(mod_ctx, &park, &g_park_guard) != MOD_OK) {
-        return mods::set_error(error, MOD_ERROR, "failed to register cutscene_park_guard setting");
     }
 
     UiModsPanelDesc panel = UI_MODS_PANEL_DESC_INIT;
