@@ -161,6 +161,17 @@ float scale_fovy_tangent(float base_fovy_deg, float scale) {
 // 0.3 per update is roughly a quarter of a second to settle at the game's 30 updates per second.
 constexpr float kEase = 0.3f;
 
+// Cutscene widening limit. Opening a shot sideways can reveal actors the cutscene script parked just
+// outside the original frame (a character who is meant to have already walked away is suddenly
+// standing there). Wide shots are where that happens, because the game already shows nearly the
+// whole set. So a cutscene shot whose own vertical FOV is at or above this limit is left exactly as
+// the game framed it. Below the limit the widening fades in over kCutBlendDeg degrees, so a shot
+// that zooms across the limit never pops. 100 switches the limit off.
+constexpr int64_t kCutLimitMin = 20;
+constexpr int64_t kCutLimitMax = 100;
+constexpr int64_t kCutLimitDefault = 40;
+constexpr float kCutBlendDeg = 5.0f;
+
 // Below this distance from 1.0 the multiplier counts as "off" and nothing is written.
 constexpr float kScaleEpsilon = 0.002f;
 
@@ -254,6 +265,8 @@ constexpr uint32_t kShopHoldFrames = 20;
 
 ConfigVarHandle g_fov = 0;  // int, 45..90, 60 = game default
 ConfigVarHandle g_cutscene = 0;  // bool, false = cutscenes keep the game's own FOV
+ConfigVarHandle g_cutscene_limit = 0;  // int, 20..100, shots at or above this FOV are not widened
+bool g_demo_skip_logged = false;
 ConfigVarHandle g_true_fov_var = 0;  // bool, true = slider is literal degrees, no softening
 ConfigVarHandle g_softening = 0;  // int, 0..100, 50 = default wide-angle softening
 
@@ -594,11 +607,34 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         // back out of the demo camera, so the value written cannot become the next base (that is
         // what climbed 26.3 -> 39.4 -> 59.1 -> 88.6 -> 133 -> clamped 150 across cutscenes).
         const float base_fovy = static_cast<float>(cam->mViewCache.mFovy);
-        // The slider's multiplier is snapped to the ladder above; 1.5 is the top rung.
-        const float step = cutscene_step(want);
+        // The slider's multiplier is snapped to the ladder above, then faded out as the shot's own
+        // FOV approaches the cutscene widening limit (see kCutLimitDefault).
+        int64_t limit = kCutLimitDefault;
+        svc_config->get_int(ctx, g_cutscene_limit, &limit);
+        if (limit < kCutLimitMin) limit = kCutLimitMin;
+        if (limit > kCutLimitMax) limit = kCutLimitMax;
+        float fade = 1.0f;
+        if (limit < kCutLimitMax) {
+            fade = (static_cast<float>(limit) - base_fovy) / kCutBlendDeg;
+            if (fade < 0.0f) fade = 0.0f;
+            if (fade > 1.0f) fade = 1.0f;
+        }
+        const float step = 1.0f + (cutscene_step(want) - 1.0f) * fade;
         g_scale = step;
         float cutscene_fovy = 0.0f;
-        if (scale_demo_fovy(step, base_fovy, &cutscene_fovy)) {
+        if (abs_f(step - 1.0f) < kScaleEpsilon) {
+            // This shot is too wide to open further: leave it exactly as the game framed it.
+            g_scale = 1.0f;
+            if (!g_demo_skip_logged) {
+                g_demo_skip_logged = true;
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "FOV Slider: cutscene shot at FOV %.1f is at/above the limit %d - left alone",
+                         static_cast<double>(base_fovy), static_cast<int>(limit));
+                svc_log->info(ctx, msg);
+            }
+        } else if (scale_demo_fovy(step, base_fovy, &cutscene_fovy)) {
+            g_demo_skip_logged = false;
             dDemo_camera_c* demo_cam = dDemo_c::getCamera();
             if (demo_cam != nullptr) {
                 demo_cam->JSGSetProjectionFovy(cutscene_fovy);
@@ -616,8 +652,9 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         }
     } else {
         // Off, or no cutscene. Nothing is written to the demo camera, so the script's framing
-        // stands; the flag only re-arms the log line for the next cutscene.
+        // stands; the flags only re-arm the log lines for the next cutscene.
         g_demo_view_logged = false;
+        g_demo_skip_logged = false;
     }
 
     // Multiplier is 1: the game's FOV is used untouched, nothing to write.
@@ -693,6 +730,22 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     cutscene.config_var = g_cutscene;
     svc_ui->pane_add_control(mod_ctx, panel, &cutscene, nullptr);
 
+    UiControlDesc cut_limit = UI_CONTROL_DESC_INIT;
+    cut_limit.kind = UI_CONTROL_NUMBER;
+    cut_limit.label = "Cutscene widening limit";
+    cut_limit.help_rml =
+        "20 to 100, default 40. Cutscene shots whose own field of view is at or above this are "
+        "left exactly as the game framed them, because widening a wide shot can reveal characters "
+        "the cutscene placed just off screen. Lower it if you still see things that should not be "
+        "there; 100 turns the limit off. Only used when Apply to cutscenes is on.";
+    cut_limit.binding = UI_BINDING_CONFIG_VAR;
+    cut_limit.config_var = g_cutscene_limit;
+    cut_limit.min = kCutLimitMin;
+    cut_limit.max = kCutLimitMax;
+    cut_limit.step = 1;
+    cut_limit.suffix = "\xC2\xB0";  // degree sign (UTF-8)
+    svc_ui->pane_add_control(mod_ctx, panel, &cut_limit, nullptr);
+
     return MOD_OK;
 }
 
@@ -762,6 +815,14 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     cutscene.default_bool = false;
     if (svc_config->register_var(mod_ctx, &cutscene, &g_cutscene) != MOD_OK) {
         return mods::set_error(error, MOD_ERROR, "failed to register cutscene_fov setting");
+    }
+
+    ConfigVarDesc cut_limit_desc = CONFIG_VAR_DESC_INIT;
+    cut_limit_desc.name = "cutscene_fov_limit";
+    cut_limit_desc.type = CONFIG_VAR_INT;
+    cut_limit_desc.default_int = kCutLimitDefault;
+    if (svc_config->register_var(mod_ctx, &cut_limit_desc, &g_cutscene_limit) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register cutscene_fov_limit setting");
     }
 
     ConfigVarDesc soft_desc = CONFIG_VAR_DESC_INIT;
