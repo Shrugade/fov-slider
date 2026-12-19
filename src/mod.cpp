@@ -358,7 +358,7 @@ namespace {
                 target = 1.0f;
             if (!g_talk_view_logged) {
                 g_talk_view_logged = true;
-                char msg[128];
+                char msg[112];
                 snprintf(msg, sizeof(msg),
                          "FOV Slider: excluded camera (algorithm %d), game FOV %.1f - easing to game FOV",
                          algorithm, static_cast(cam->mViewCache.mFovy));
