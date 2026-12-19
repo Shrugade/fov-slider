@@ -40,6 +40,10 @@
 //   - events involving Auru,
 //   - scripted event cameras while their camera script runs.
 //
+// The counter flow (shop_process) only counts while the camera is on a conversation (talk or
+// one-sided camera). The hook also fires outdoors when pressing A or chasing goats, which used to
+// switch the slider off for a moment.
+//
 // Shop rooms: every shop NPC derives from dShopSystem_c and runs initShopSystem() when it starts.
 // We hook that and remember the stage name and room number it lives in. Only interior stages
 // (names starting with 'R', e.g. R_SP01, R_SP109, R_SP160) are remembered, so an outdoor stall does
@@ -271,6 +275,12 @@ bool g_talk_view_logged = false;
 // dCamera_c::mFrameCounter rather than a wall clock.
 bool g_shop_seen_this_frame = false;
 
+// The NPC of the latest shop_process call, and the last one that was ignored (so the log line is
+// not repeated). g_camera_algorithm is the camera algorithm seen by the latest bumpCheck.
+fopAc_ac_c* g_shop_seen_npc = nullptr;
+fopAc_ac_c* g_last_ignored_shop_npc = nullptr;
+int g_camera_algorithm = -1;
+
 // The interior room that a shop NPC lives in.
 struct ShopRoom {
     char stage[16];
@@ -361,13 +371,18 @@ HookAction on_shop_init_pre(ModContext* ctx, void* args, void*, void*) {
     return HOOK_CONTINUE;
 }
 
-// Runs every frame while a shop's message flow is executing.
+// Runs whenever shop_process executes. That is NOT proof of a shop visit: the log shows it firing
+// outdoors in Ordon while pressing A or chasing goats. So the call is only noted here; bumpCheck
+// decides whether it counts, by checking that the game camera is really on a conversation (talk or
+// one-sided camera, which is what a counter reports). Nothing a goat does puts the camera there.
 HookAction on_shop_process_pre(ModContext* ctx, void* args, void*, void*) {
-    // The frame stamp is taken from the camera in bumpCheck; here we only note that the flow ran.
-    g_shop_ever_seen = true;
-    g_shop_seen_this_frame = true;
     auto* npc = mods::arg<dShopSystem_c*>(args, 0);
-    mark_shop_room(ctx, static_cast<fopAc_ac_c*>(npc));
+    auto* actor = static_cast<fopAc_ac_c*>(npc);
+    g_shop_seen_this_frame = true;
+    g_shop_seen_npc = actor;
+    if (g_camera_algorithm == kAlgorythmTalk || g_camera_algorithm == kAlgorythmOneSide) {
+        mark_shop_room(ctx, actor);  // interior stages only
+    }
     return HOOK_CONTINUE;
 }
 
@@ -402,6 +417,11 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
             snprintf(g_last_stage, sizeof(g_last_stage), "%s", stage);
             g_last_room = room;
             scene_changed = true;
+            // A shop flow never survives a scene or room change; forget any stamp so it cannot
+            // hold the slider off in the next place.
+            g_shop_ever_seen = false;
+            g_shop_seen_this_frame = false;
+            g_last_ignored_shop_npc = nullptr;
             char msg[112];
             snprintf(msg, sizeof(msg), "FOV Slider: scene %s room %d (shop room: %s)", stage, room,
                      in_shop_room() ? "yes" : "no");
@@ -461,9 +481,24 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
 
     // The flow's frame stamp is refreshed here, where the camera's frame counter is available.
     const uint32_t frame = cam->mFrameCounter;
+    g_camera_algorithm = algorithm;
     if (g_shop_seen_this_frame) {
         g_shop_seen_this_frame = false;
-        g_shop_last_seen = frame;
+        if (algorithm == kAlgorythmTalk || algorithm == kAlgorythmOneSide) {
+            // The camera is on a conversation: this is a real shop counter flow.
+            g_shop_ever_seen = true;
+            g_shop_last_seen = frame;
+            g_last_ignored_shop_npc = nullptr;
+        } else if (g_shop_seen_npc != g_last_ignored_shop_npc) {
+            g_last_ignored_shop_npc = g_shop_seen_npc;
+            const char* st = dComIfGp_getStartStageName();
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "FOV Slider: ignored shop_process from actor profile %d in %s (camera %d)",
+                     static_cast<int>(fopAcM_GetProfName(g_shop_seen_npc)), st != nullptr ? st : "?",
+                     algorithm);
+            svc_log->info(ctx, msg);
+        }
     }
 
     if (in_shop_room() || shop_running(frame)) {
