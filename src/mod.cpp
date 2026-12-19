@@ -57,8 +57,6 @@
 #include "d/d_cam_param.h"  // dCamParam_c: Algorythmn
 #include "d/d_shop_system.h"  // dShopSystem_c
 #include "f_op/f_op_actor_mng.h"  // fopAcM_GetProfName, fopAcM_GetRoomNo
-#include "f_op/f_op_actor_iter.h"  // fopAcIt_Executor
-#include "f_op/f_op_actor.h"  // fopAc_ac_c: current.pos, speedF
 #include "f_pc/f_pc_name.h"  // fpcNm_NPC_RAFREL_e
 
 #include <cstdint>
@@ -113,6 +111,7 @@ constexpr int kAlgorythmOneSide = 17;
 
 // Set once the cutscene scaling has been logged for the current cutscene, so the log line does not
 // repeat every update.
+bool g_park_logged = false;
 bool g_demo_view_logged = false;
 
 // Cutscenes: camera_execute() takes the rendered FOV from dDemo_camera_c::mProjFovy when the shot
@@ -161,96 +160,37 @@ float quantise_to_step_of_1_5(float i_scale) {
     return step;
 }
 
-// A character that has just stopped walking looks wrong at a wide FOV: the game parked it mid-shot
-// and the pose was framed for the game's own lens. Detect that moment and hold the slider off for a
-// short while.
+// A character the cutscene has parked looks wrong at a wider lens: the shot was framed for the
+// game's own FOV and the pose was set up for it. Detect that and hold the slider off for it.
 //
-// "Parked" = an actor that was moving and is now still, for a few frames running. Only actors near
-// the camera count, so a background villager standing still does not hold the FOV down all
-// cutscene.
+// The actor's own current.pos is NOT the place to look. While a JStudio demo drives a character,
+// d_a_alink_demo.inc:663 chooses the demo's own position (dDemo_actor_c::getTrans()) instead of
+// current.pos, so current.pos sits still for the whole shot and a movement test on it never sees
+// anything move - which is exactly why the first version of this never fired.
+//
+// So the demo's actor list is watched instead: dDemo_c::m_object->mpActors, up to mActorNum.
 struct ParkWatch {
-    fpc_ProcID id;
+    int index;
     cXyz lastPos;
     uint16_t stillFrames;
     uint16_t movingFrames;
     bool seen;
 };
 
-constexpr int kParkWatchMax = 24;         // how many actors are tracked at once
+constexpr int kParkWatchMax = 32;         // the demo list holds at most 32 actors
 constexpr uint16_t kParkStillFrames = 4;  // frames of no movement that count as stopped
 constexpr uint16_t kParkMovingFrames = 4; // frames of movement that count as walking again
-constexpr uint16_t kParkHoldFrames = 20;  // how long the slider stays off after a stop
-constexpr float kParkMoveEpsilon = 0.5f;  // units per frame that count as movement
-constexpr float kParkNearDist = 700.0f;   // only actors this close to the camera matter
+constexpr uint16_t kParkHoldFrames = 30;  // how long the slider stays off after a stop
+constexpr float kParkMoveEpsilon = 0.02f; // demo units per frame that count as movement
 
 ParkWatch g_park[kParkWatchMax];
-uint16_t g_park_hold = 0;   // frames left with the slider held off
-
-struct ParkScan {
-    const cXyz* eye;
-    bool stopped;
-};
-
-int park_scan_actor(void* i_actor, void* i_data) {
-    auto* actor = static_cast<fopAc_ac_c*>(i_actor);
-    auto* scan = static_cast<ParkScan*>(i_data);
-    if (actor == nullptr || scan == nullptr) {
-        return 1;
-    }
-
-    // Only actors near the lens can look awkward in frame.
-    const cXyz delta = actor->current.pos - *scan->eye;
-    if (delta.abs() > kParkNearDist) {
-        return 1;
-    }
-
-    ParkWatch* slot = nullptr;
-    for (int i = 0; i < kParkWatchMax; ++i) {
-        if (g_park[i].seen && g_park[i].id == fopAcM_GetID(actor)) {
-            slot = &g_park[i];
-            break;
-        }
-    }
-    if (slot == nullptr) {
-        for (int i = 0; i < kParkWatchMax; ++i) {
-            if (!g_park[i].seen) {
-                slot = &g_park[i];
-                slot->seen = true;
-                slot->id = fopAcM_GetID(actor);
-                slot->lastPos = actor->current.pos;
-                slot->stillFrames = 0;
-                slot->movingFrames = 0;
-                break;
-            }
-        }
-        if (slot == nullptr) {
-            return 1;
-        }
-    }
-
-    const cXyz moved = actor->current.pos - slot->lastPos;
-    slot->lastPos = actor->current.pos;
-    const bool is_moving = moved.abs() > kParkMoveEpsilon || actor->speedF > kParkMoveEpsilon;
-
-    if (is_moving) {
-        slot->movingFrames++;
-        slot->stillFrames = 0;
-    } else {
-        slot->stillFrames++;
-        // Was walking and has just come to a stop: this is the moment that reads badly.
-        if (slot->stillFrames >= kParkStillFrames && slot->movingFrames >= kParkMovingFrames) {
-            scan->stopped = true;
-            slot->movingFrames = 0;
-        }
-    }
-    return 1;
-}
+uint16_t g_park_hold = 0;
 
 // Forget every tracked actor and any hold in progress.
 void park_watch_reset() {
     for (int i = 0; i < kParkWatchMax; ++i) {
         ParkWatch& w = g_park[i];
-        w.id = 0;
+        w.index = -1;
         w.lastPos.x = 0.0f;
         w.lastPos.y = 0.0f;
         w.lastPos.z = 0.0f;
@@ -261,14 +201,73 @@ void park_watch_reset() {
     g_park_hold = 0;
 }
 
-// True while a character near the camera has just stopped moving.
-bool park_hold_active(const cXyz* i_eye) {
-    ParkScan scan{i_eye, false};
-    fopAcIt_Executor(park_scan_actor, &scan);
-    if (scan.stopped) {
+// True while a character in the current cutscene has just stopped moving.
+bool park_hold_active() {
+    dDemo_object_c* object = dDemo_c::m_object;
+    if (object == nullptr || dDemo_c::getMode() == 0) {
+        return false;
+    }
+
+    bool stopped = false;
+    const int count = object->mActorNum < kParkWatchMax ? object->mActorNum : kParkWatchMax;
+    for (int a = 0; a < count; ++a) {
+        dDemo_actor_c* demo_actor = object->mpActors[a];
+        if (demo_actor == nullptr) {
+            continue;
+        }
+        // Only a character the demo is actually placing can be "parked" by it.
+        if (!demo_actor->checkEnable(dDemo_actor_c::ENABLE_TRANS_e)) {
+            continue;
+        }
+        const cXyz& pos = demo_actor->getTrans();
+
+        ParkWatch* slot = nullptr;
+        for (int i = 0; i < kParkWatchMax; ++i) {
+            if (g_park[i].seen && g_park[i].index == a) {
+                slot = &g_park[i];
+                break;
+            }
+        }
+        if (slot == nullptr) {
+            for (int i = 0; i < kParkWatchMax; ++i) {
+                if (!g_park[i].seen) {
+                    slot = &g_park[i];
+                    slot->seen = true;
+                    slot->index = a;
+                    slot->lastPos = pos;
+                    slot->stillFrames = 0;
+                    slot->movingFrames = 0;
+                    break;
+                }
+            }
+            if (slot == nullptr) {
+                continue;
+            }
+        }
+
+        const cXyz moved = pos - slot->lastPos;
+        slot->lastPos = pos;
+        if (moved.abs() > kParkMoveEpsilon) {
+            slot->movingFrames++;
+            slot->stillFrames = 0;
+        } else {
+            slot->stillFrames++;
+            // Was being walked and has just come to a stop: the pose the game framed for.
+            if (slot->stillFrames >= kParkStillFrames &&
+                slot->movingFrames >= kParkMovingFrames) {
+                stopped = true;
+                slot->movingFrames = 0;
+            }
+        }
+    }
+
+    if (stopped) {
         g_park_hold = kParkHoldFrames;
     } else if (g_park_hold > 0) {
         g_park_hold--;
+        if (g_park_hold == 0) {
+            g_park_logged = false;   // re-arm for the next park in this cutscene
+        }
     }
     return g_park_hold > 0;
 }
@@ -554,12 +553,18 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
                 if (!cutscene_on) {
                     target = 1.0f;
                     snap = true;
-                } else if (park_guard_on && park_hold_active(&cam->mViewCache.mEye)) {
-                    // A character near the lens has just stopped moving. The game parked it for the
+                } else if (park_guard_on && park_hold_active()) {
+                    // A character in the shot has just stopped moving. The game parked it for the
                     // shot's own framing; at a wider FOV that pose reads badly, so hold the slider
                     // off until it moves again.
                     target = 1.0f;
                     snap = true;
+                    if (!g_park_logged) {
+                        g_park_logged = true;
+                        svc_log->info(ctx,
+                                      "FOV Slider: parked character in shot - holding FOV at the "
+                                      "game's own until it moves");
+                    }
                 }
             } else if (dComIfGp_event_runCheck() &&
                        (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
@@ -625,6 +630,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         if (demo == 0) {
             // Outside a cutscene nothing is tracked: a new one starts from a clean slate.
             park_watch_reset();
+            g_park_logged = false;
         }
     }
 
