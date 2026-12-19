@@ -119,39 +119,44 @@ bool g_demo_view_logged = false;
 // (heads stay where they were) and opens the view horizontally; the letterbox is a scissor rectangle
 // that widezoom_correction() only rewrites when isWideZoom() is on, so the bars are untouched.
 // Returns true when a demo camera was found and scaled.
-// Cutscene FOV only ever changes by one of these steps, so a shot never gets an arbitrary
-// multiplier. The slider's own value picks the nearest one. Worked out with a plain table rather
-// than <cmath>: MSVC 14.52 fails to compile that header (same reason this file has no <chrono>).
-float quantise_cutscene_step(float i_scale) {
-    // 1.0 is the game's own framing; the rest widen it, and their reciprocals narrow it.
-    static constexpr float kUp[] = {1.0f, 1.1f, 1.2f, 1.25f};
-    constexpr int kCount = 4;
+// A cutscene's FOV is capped per shot, in degrees, not as a ratio.
+//
+// A ratio cannot work here: the shots run from about 20 to 55 degrees (the game sets each one for
+// its framing), so x1.25 is +5 degrees on the tight shot and +14 on the wide one. The tight shots
+// are the ones that read badly wide - that is the Rusl problem - so a fixed multiplier is either
+// too much for them or too little for the rest. Instead the result is held to the game's own FOV
+// for that shot plus a fixed number of degrees: the slider still decides the direction and the
+// ladder, the shot decides how far it can go.
+constexpr float kCutsceneMaxWiden = 4.0f;    // degrees a cutscene may open beyond the game's own
+constexpr float kCutsceneMaxNarrow = 4.0f;   // degrees it may close inside it
+
+// The slider's own multiplier, snapped to a short ladder so a shot never gets an odd factor.
+float cutscene_step(float i_scale) {
+    static constexpr float kUp[] = {1.0f, 1.05f, 1.1f, 1.2f, 1.25f, 1.5f};
+    constexpr int kCount = 6;
 
     if (i_scale >= 1.0f) {
         float best = kUp[0];
         float best_dist = i_scale - kUp[0];
         for (int i = 1; i < kCount; ++i) {
-            const float dist = i_scale - kUp[i];
-            // distance on either side; pick the nearer step
-            const float d = dist < 0.0f ? -dist : dist;
-            if (d < best_dist) {
+            const float d = i_scale - kUp[i];
+            const float dist = d < 0.0f ? -d : d;
+            if (dist < best_dist) {
                 best = kUp[i];
-                best_dist = d;
+                best_dist = dist;
             }
         }
         return best;
     }
-
-    // Below 1.0: the reciprocals, nearest one wins.
     float best = 1.0f;
     float best_dist = 1.0f - i_scale;
     for (int i = 1; i < kCount; ++i) {
         const float step = 1.0f / kUp[i];
-        const float dist = i_scale - step;
-        const float d = dist < 0.0f ? -dist : dist;
-        if (d < best_dist) {
+        const float d = i_scale - step;
+        const float dist = d < 0.0f ? -d : d;
+        if (dist < best_dist) {
             best = step;
-            best_dist = d;
+            best_dist = dist;
         }
     }
     return best;
@@ -175,6 +180,15 @@ bool scale_demo_fovy(float i_scale, float i_base_fovy, float* o_scaled) {
     // is how the FOV climbed 26.3 -> 39.4 -> 59.1 -> 88.6 -> 133 -> clamped 150 across successive
     // cutscenes. Nothing we write can become a base this way, whatever the demo camera keeps.
     float scaled = i_base_fovy * i_scale;
+
+    // The per-shot cap: never more than kCutsceneMaxWiden degrees above the game's own FOV for
+    // this shot, nor more than kCutsceneMaxNarrow below it. The game's value is what the shot was
+    // framed for, so the cap scales with the shot instead of being one number for all of them.
+    const float ceiling = i_base_fovy + kCutsceneMaxWiden;
+    const float floor = i_base_fovy - kCutsceneMaxNarrow;
+    if (scaled > ceiling) scaled = ceiling;
+    if (scaled < floor) scaled = floor;
+
     if (scaled < kHardMinFov) scaled = kHardMinFov;
     if (scaled > kHardMaxFov) scaled = kHardMaxFov;
     *o_scaled = scaled;
@@ -478,12 +492,12 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         // back out of the demo camera, so the value written cannot become the next base (that is
         // what climbed 26.3 -> 39.4 -> 59.1 -> 88.6 -> 133 -> clamped 150 across cutscenes).
         const float base_fovy = static_cast<float>(cam->mViewCache.mFovy);
-        // Cutscenes only ever step by 1.5x: the slider's own multiplier is snapped to the nearest
-        // whole 1.5 step, so a shot never gets an odd factor like 1.25.
-        const float cutscene_step = quantise_cutscene_step(want);
-        g_scale = cutscene_step;
+        // The slider's multiplier is snapped to a short ladder, then capped in degrees per shot
+        // inside scale_demo_fovy - the tight shots cannot take the same ratio the wide ones can.
+        const float step = cutscene_step(want);
+        g_scale = step;
         float cutscene_fovy = 0.0f;
-        if (scale_demo_fovy(cutscene_step, base_fovy, &cutscene_fovy)) {
+        if (scale_demo_fovy(step, base_fovy, &cutscene_fovy)) {
             dDemo_camera_c* demo_cam = dDemo_c::getCamera();
             if (demo_cam != nullptr) {
                 demo_cam->JSGSetProjectionFovy(cutscene_fovy);
@@ -493,7 +507,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
                 char msg[128];
                 snprintf(msg, sizeof(msg),
                          "FOV Slider: cutscene FOV %.1f, step x%.3f (slider %d -> x%.2f, rounded) -> %.1f",
-                         static_cast<double>(base_fovy), static_cast<double>(cutscene_step),
+                         static_cast<double>(base_fovy), static_cast<double>(step),
                          static_cast<int>(setting), static_cast<double>(want),
                          static_cast<double>(cutscene_fovy));
                 svc_log->info(ctx, msg);
