@@ -36,13 +36,18 @@
 // links on Linux only, and only because Linux tolerates undefined symbols in a shared object.
 //
 // Where the multiplier goes to 1 (the game's own FOV is used):
-//   - SHOP ROOMS, for as long as you are inside them (see below),
-//   - a shop's counter/browsing flow (dShopSystem_c::shop_process, 20 frame hold),
-//   - CONVERSATIONS: the talk camera (dCamera_c::talktoCamera) places the camera for its own FOV,
-//     so changing the FOV afterwards breaks its framing,
-//   - JStudio cutscenes (dDemo_c::getMode() != 0),
+//   - SHOP ROOMS, for as long as you are inside them (see below); shops look wrong at higher FOVs,
+//   - CONVERSATIONS (and a shop's counter flow, dShopSystem_c::shop_process, 20 frame hold): the
+//     talk camera (dCamera_c::talktoCamera) places the camera for its own FOV, so changing the FOV
+//     afterwards breaks its framing,
+//   - JStudio cutscenes (dDemo_c::getMode() != 0), unless Cutscene field of view is above 100,
 //   - events involving Auru,
-//   - scripted event cameras while their camera script runs.
+//   - the title screen.
+//
+// Where only PART of the widening is kept (the "Widening kept in events" setting, 0-100%,
+// default 50; 0 = the game's own FOV, 100 = the full slider value):
+//   - scripted event cameras while their camera script runs. Every scene change starts with one for
+//     about a second; holding the game's FOV there and then sliding wider was a visible zoom.
 //
 // The counter flow (shop_process) only counts while the camera is on a conversation (talk or
 // one-sided camera). The hook also fires outdoors when pressing A or chasing goats, which used to
@@ -176,6 +181,12 @@ constexpr int64_t kCutLimitMax = 100;
 constexpr int64_t kCutLimitDefault = 40;
 constexpr float kCutBlendDeg = 5.0f;
 
+// How much of the slider's widening is kept under scripted event cameras, as a whole percent.
+// 0 = the game's own FOV there (the old behaviour), 100 = the full slider value. Shops never use it.
+constexpr int64_t kKeepMin = 0;
+constexpr int64_t kKeepMax = 100;
+constexpr int64_t kKeepDefault = 50;
+
 // Below this distance from 1.0 the multiplier counts as "off" and nothing is written.
 constexpr float kScaleEpsilon = 0.002f;
 
@@ -247,6 +258,7 @@ ConfigVarHandle g_cutscene_limit = 0;  // int, 20..100, shots at or above this F
 ConfigVarHandle g_true_fov_var = 0;  // bool, true = slider is literal degrees, no softening
 ConfigVarHandle g_softening = 0;  // int, 0..100, 50 = default wide-angle softening
 ConfigVarHandle g_ease_talk = 0;  // bool, true = slide the FOV in and out of conversations
+ConfigVarHandle g_event_keep = 0;  // int, 0..100 percent of the widening kept under event cameras
 
 // True while the title menu actor is in the stage: the title screen keeps the game's own FOV.
 bool g_title_present = false;
@@ -462,6 +474,14 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     const bool cutscene_on = cutscene_pct > kCutScaleMin;
     const float cutscene_mult = static_cast<float>(cutscene_pct) / 100.0f;
     svc_config->get_bool(ctx, g_true_fov_var, &g_true_fov);
+
+    // The multiplier used under scripted event cameras: part of the way from the game's own FOV
+    // (1.0) to what the slider asks for.
+    int64_t keep_pct = kKeepDefault;
+    svc_config->get_int(ctx, g_event_keep, &keep_pct);
+    if (keep_pct < kKeepMin) keep_pct = kKeepMin;
+    if (keep_pct > kKeepMax) keep_pct = kKeepMax;
+    const float kept_target = 1.0f + (want - 1.0f) * (static_cast<float>(keep_pct) / 100.0f);
     {
         int64_t softening = kSoftDefault;
         svc_config->get_int(ctx, g_softening, &softening);
@@ -501,7 +521,8 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     }
 
     if (in_shop_room() || shop_running(frame)) {
-        // Shops keep the game's own FOV, immediately and for as long as you are in them.
+        // Shops always keep the game's own FOV, immediately and for as long as you are in them:
+        // they look wrong at higher FOVs. Never part of the "kept widening" below.
         target = 1.0f;
         snap = true;
         if (!g_shop_view_logged) {
@@ -515,7 +536,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     } else {
         if (g_shop_view_logged) {
             g_shop_view_logged = false;
-            svc_log->info(ctx, "FOV Slider: left the shop, slider on");
+            svc_log->info(ctx, "FOV Slider: left the shop");
         }
 
         // The title screen is a normal stage behind a 2D menu, with its own camera and demo camera,
@@ -555,8 +576,10 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
                 // Events involving Auru.
                 target = 1.0f;
             } else if (scripted && staff >= 0) {
-                // Scripted event cameras, only while their camera script is running.
-                target = 1.0f;
+                // Scripted event cameras, only while their camera script is running (this includes
+                // the entry camera at the start of every scene). Only part of the widening is
+                // kept, so the FOV does not sit at the game's value and then slide wider.
+                target = kept_target;
             }
         }
     }
@@ -695,6 +718,23 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     true_fov.config_var = g_true_fov_var;
     svc_ui->pane_add_control(mod_ctx, panel, &true_fov, nullptr);
 
+    UiControlDesc keep = UI_CONTROL_DESC_INIT;
+    keep.kind = UI_CONTROL_NUMBER;
+    keep.label = "Widening kept in events";
+    keep.help_rml =
+        "0 to 100 percent, default 50. Scripted event cameras (including the short one at the "
+        "start of every area) keep this share of your field of view widening. 0 uses the game's "
+        "own field of view there and slides wider afterwards; 100 keeps the full setting, which "
+        "is smoothest but can show more than a scripted shot intended. Shops and conversations "
+        "always use the game's own view.";
+    keep.binding = UI_BINDING_CONFIG_VAR;
+    keep.config_var = g_event_keep;
+    keep.min = kKeepMin;
+    keep.max = kKeepMax;
+    keep.step = 5;
+    keep.suffix = "%";
+    svc_ui->pane_add_control(mod_ctx, panel, &keep, nullptr);
+
     UiControlDesc ease_talk = UI_CONTROL_DESC_INIT;
     ease_talk.kind = UI_CONTROL_TOGGLE;
     ease_talk.label = "Ease in and out of conversations";
@@ -826,6 +866,14 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     soft_desc.default_int = kSoftDefault;
     if (svc_config->register_var(mod_ctx, &soft_desc, &g_softening) != MOD_OK) {
         return mods::set_error(error, MOD_ERROR, "failed to register softening setting");
+    }
+
+    ConfigVarDesc keep_desc = CONFIG_VAR_DESC_INIT;
+    keep_desc.name = "event_keep";
+    keep_desc.type = CONFIG_VAR_INT;
+    keep_desc.default_int = kKeepDefault;
+    if (svc_config->register_var(mod_ctx, &keep_desc, &g_event_keep) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register event_keep setting");
     }
 
     ConfigVarDesc ease_talk_desc = CONFIG_VAR_DESC_INIT;
