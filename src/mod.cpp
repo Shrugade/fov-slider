@@ -1,7 +1,9 @@
-// FOV Slider: a Dusklight mod that adds a field of view setting.
+// FOV Slider: a Dusklight mod that adds field of view settings.
 //
-// One setting, 45-90, default 60. It is a MULTIPLIER on the game's own vertical FOV: 60 means
-// "exactly what the game does", 90 means 1.5x wider, 45 means 0.75x (zoomed in).
+// Field of View, 45-120, default 60. It is a MULTIPLIER on the game's own vertical FOV: 60 means
+// "exactly what the game does", 90 means 1.5x wider, 45 means 0.75x (zoomed in). Related settings:
+// Wide-angle softening, True field of view, and for story cutscenes Cutscene field of view
+// (100-125%, 100 = the game's own framing) and Cutscene widening limit.
 //
 // How it works: dCamera_c::Run() does `mFovy = mViewCache.mFovy;` right before it calls
 // bumpCheck(). mViewCache.mFovy is the game's own FOV state (the camera engines ease it toward
@@ -175,9 +177,6 @@ constexpr float kCutBlendDeg = 5.0f;
 // Below this distance from 1.0 the multiplier counts as "off" and nothing is written.
 constexpr float kScaleEpsilon = 0.002f;
 
-// Algorythmn() value of dCamera_c::talktoCamera. dCamera_c::Run() calls
-// engine_tbl[mCamParam.Algorythmn(style)] directly, so the number IS the index into engine_tbl:
-//   0 letCamera, 1 chaseCamera, 2 lockonCamera, 3 talktoCamera, 4 subjectCamera, ...
 // Algorythmn() values that must keep the game's own FOV. dCamera_c::Run() calls
 // engine_tbl[mCamParam.Algorythmn(style)], so the number IS the index into engine_tbl:
 //   0 letCamera, 1 chaseCamera, 2 lockonCamera, 3 talktoCamera, 4 subjectCamera, 5 fixedPosition,
@@ -191,29 +190,34 @@ constexpr float kScaleEpsilon = 0.002f;
 constexpr int kAlgorythmTalk = 3;
 constexpr int kAlgorythmOneSide = 17;
 
-// Set once the cutscene scaling has been logged for the current cutscene, so the log line does not
-// repeat every update.
-bool g_demo_view_logged = false;
+// True while the camera is on a conversation (talk or one-sided camera, e.g. a shop counter).
+bool is_conversation_camera(int algorithm) {
+    return algorithm == kAlgorythmTalk || algorithm == kAlgorythmOneSide;
+}
 
-// Cutscenes: camera_execute() takes the rendered FOV from dDemo_camera_c::mProjFovy when the shot
-// enables ENABLE_PROJ_FOVY_e, not from dCamera_c::mFovy, so writing mFovy there does nothing. Scale
-// the demo camera's own field instead. Vertical FOV is scaled, which keeps the vertical framing
-// (heads stay where they were) and opens the view horizontally; the letterbox is a scissor rectangle
-// that widezoom_correction() only rewrites when isWideZoom() is on, so the bars are untouched.
-// Returns true when a demo camera was found and scaled.
+// Set once the cutscene scaling (or the decision to leave a shot alone) has been logged for the
+// current cutscene, so the log lines do not repeat every update.
+bool g_demo_view_logged = false;
+bool g_demo_skip_logged = false;
+
 // Cutscene multiplier, set directly by the "Cutscene field of view" setting: 100 = the game's own
 // framing (off), 125 = the shot opened by 25%. Stored as a whole percent.
 constexpr int64_t kCutScaleMin = 100;
 constexpr int64_t kCutScaleMax = 125;
 constexpr int64_t kCutScaleDefault = 100;
 
-bool scale_demo_fovy(float i_scale, float i_base_fovy, float* o_scaled) {
-    if (dDemo_c::getMode() == 0) {
-        return false;
-    }
+// Cutscenes: camera_execute() takes the rendered FOV from dDemo_camera_c::mProjFovy when the shot
+// enables ENABLE_PROJ_FOVY_e, not from dCamera_c::mFovy, so writing mFovy there does nothing. Scale
+// the demo camera's own field instead. Vertical FOV is scaled, which keeps the vertical framing
+// (heads stay where they were) and opens the view horizontally; the letterbox is a scissor rectangle
+// that widezoom_correction() only rewrites when isWideZoom() is on, so the bars are untouched.
+//
+// Call only while a cutscene is running (dDemo_c::getMode() != 0). Computes the scaled FOV into
+// o_scaled and returns the demo camera to write it to, or nullptr when there is none.
+dDemo_camera_c* scale_demo_fovy(float i_scale, float i_base_fovy, float* o_scaled) {
     dDemo_camera_c* demo = dDemo_c::getCamera();
     if (demo == nullptr) {
-        return false;
+        return nullptr;
     }
     // No checkEnable(ENABLE_PROJ_FOVY_e) test here on purpose. The game only reads this camera's
     // FOV when the shot sets that flag; when it does not, the cutscene renders fopCamM's leftover
@@ -225,7 +229,7 @@ bool scale_demo_fovy(float i_scale, float i_base_fovy, float* o_scaled) {
     // is how the FOV climbed 26.3 -> 39.4 -> 59.1 -> 88.6 -> 133 -> clamped 150 across successive
     // cutscenes. Nothing we write can become a base this way, whatever the demo camera keeps.
     *o_scaled = scale_fovy_tangent(i_base_fovy, i_scale);
-    return true;
+    return demo;
 }
 
 // The shop hold is counted in frames, not milliseconds, so this file does not include <chrono>.
@@ -235,15 +239,14 @@ bool scale_demo_fovy(float i_scale, float i_base_fovy, float* o_scaled) {
 // bridge the frame or two where shop_process stops before the shop camera comes down.
 constexpr uint32_t kShopHoldFrames = 20;
 
-ConfigVarHandle g_fov = 0;  // int, 45..90, 60 = game default
-ConfigVarHandle g_cutscene_scale = 0;  // int, 100..125 percent, 100 = cutscenes keep the game's own FOV
+ConfigVarHandle g_fov = 0;  // int, 45..120, 60 = game default
+ConfigVarHandle g_cutscene_scale = 0;  // int, 100..125 percent, 100 = game's own cutscene FOV
 ConfigVarHandle g_cutscene_limit = 0;  // int, 20..100, shots at or above this FOV are not widened
-bool g_demo_skip_logged = false;
 ConfigVarHandle g_true_fov_var = 0;  // bool, true = slider is literal degrees, no softening
 ConfigVarHandle g_softening = 0;  // int, 0..100, 50 = default wide-angle softening
 
 // True while the title menu actor is in the stage: the title screen keeps the game's own FOV.
-bool g_title_view_logged = false;
+bool g_title_present = false;
 
 // The multiplier currently applied to the game's FOV (1.0 = the game's own).
 float g_scale = 1.0f;
@@ -252,16 +255,13 @@ float g_scale = 1.0f;
 // advances once per Run(), i.e. once per frame).
 uint32_t g_shop_last_seen = 0;
 bool g_shop_ever_seen = false;
-bool g_shop_hook_ok = false;
 bool g_shop_view_logged = false;
 bool g_talk_view_logged = false;
 
-// Set by the shop_process hook, consumed by the next bumpCheck so the frame stamp comes from
-// dCamera_c::mFrameCounter rather than a wall clock.
-bool g_shop_seen_this_frame = false;
-
-// The NPC of the latest shop_process call, and the last one that was ignored (so the log line is
-// not repeated). g_camera_algorithm is the camera algorithm seen by the latest bumpCheck.
+// Set by the shop_process hook (non-null = it ran since the last camera update) and consumed by the
+// next bumpCheck, so the frame stamp comes from dCamera_c::mFrameCounter rather than a wall clock.
+// g_last_ignored_shop_npc is the last NPC whose call was ignored (so the log line is not repeated).
+// g_camera_algorithm is the camera algorithm seen by the latest bumpCheck.
 fopAc_ac_c* g_shop_seen_npc = nullptr;
 fopAc_ac_c* g_last_ignored_shop_npc = nullptr;
 int g_camera_algorithm = -1;
@@ -363,9 +363,8 @@ HookAction on_shop_init_pre(ModContext* ctx, void* args, void*, void*) {
 HookAction on_shop_process_pre(ModContext* ctx, void* args, void*, void*) {
     auto* npc = mods::arg<dShopSystem_c*>(args, 0);
     auto* actor = static_cast<fopAc_ac_c*>(npc);
-    g_shop_seen_this_frame = true;
     g_shop_seen_npc = actor;
-    if (g_camera_algorithm == kAlgorythmTalk || g_camera_algorithm == kAlgorythmOneSide) {
+    if (is_conversation_camera(g_camera_algorithm)) {
         mark_shop_room(ctx, actor);  // interior stages only
     }
     return HOOK_CONTINUE;
@@ -405,7 +404,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
             // A shop flow never survives a scene or room change; forget any stamp so it cannot
             // hold the slider off in the next place.
             g_shop_ever_seen = false;
-            g_shop_seen_this_frame = false;
+            g_shop_seen_npc = nullptr;
             g_last_ignored_shop_npc = nullptr;
             char msg[112];
             snprintf(msg, sizeof(msg), "FOV Slider: scene %s room %d (shop room: %s)", stage, room,
@@ -419,6 +418,11 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     const int staff = static_cast<int>(cam->mEventData.mStaffIdx);
     const int demo = static_cast<int>(dDemo_c::getMode());
 
+    int64_t setting = kFovDefault;
+    svc_config->get_int(ctx, g_fov, &setting);
+    if (setting < kFovMin) setting = kFovMin;
+    if (setting > kFovMax) setting = kFovMax;
+
     // Trace: one log line whenever the camera in charge changes, even with the slider at 60.
     {
         const int mode = static_cast<int>(cam->Mode());
@@ -429,31 +433,22 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
             g_trace_staff = staff;
             g_trace_demo = demo;
             g_trace_evcam = scripted;
-            int64_t shown = 0;
-            svc_config->get_int(ctx, g_fov, &shown);
             char msg[176];
             snprintf(msg, sizeof(msg),
                      "FOV Slider: camera algorithm %d, mode %d, event camera %d (staff %d), "
                      "demo %d, game FOV %.1f, slider %d",
                      algorithm, mode, scripted ? 1 : 0, staff, demo,
-                     static_cast<double>(cam->mViewCache.mFovy), static_cast<int>(shown));
+                     static_cast<double>(cam->mViewCache.mFovy), static_cast<int>(setting));
             svc_log->info(ctx, msg);
         }
     }
 
-    int64_t setting = kFovDefault;
-    svc_config->get_int(ctx, g_fov, &setting);
-    if (setting < kFovMin) setting = kFovMin;
-    if (setting > kFovMax) setting = kFovMax;
-
-    // The multiplier the slider asks for when nothing excludes it.
-    // What the slider is asking for, before any exclusion releases it. The cutscene path needs
-    // this even when `target` has been forced back to 1.0.
+    // What the slider is asking for, before any exclusion releases it.
     const float want = static_cast<float>(setting) / static_cast<float>(kFovDefault);
     float target = want;
 
-    // Whether the slider also applies to story cutscenes. Read once, used by the exclusion below
-    // and by the cutscene scaling further down.
+    // The cutscene multiplier (100 = off). Read once, used by the cutscene exclusion below and by
+    // the cutscene scaling further down.
     int64_t cutscene_pct = kCutScaleDefault;
     svc_config->get_int(ctx, g_cutscene_scale, &cutscene_pct);
     if (cutscene_pct < kCutScaleMin) cutscene_pct = kCutScaleMin;
@@ -471,20 +466,21 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     // The flow's frame stamp is refreshed here, where the camera's frame counter is available.
     const uint32_t frame = cam->mFrameCounter;
     g_camera_algorithm = algorithm;
-    if (g_shop_seen_this_frame) {
-        g_shop_seen_this_frame = false;
-        if (algorithm == kAlgorythmTalk || algorithm == kAlgorythmOneSide) {
+    if (g_shop_seen_npc != nullptr) {
+        fopAc_ac_c* seen_npc = g_shop_seen_npc;
+        g_shop_seen_npc = nullptr;
+        if (is_conversation_camera(algorithm)) {
             // The camera is on a conversation: this is a real shop counter flow.
             g_shop_ever_seen = true;
             g_shop_last_seen = frame;
             g_last_ignored_shop_npc = nullptr;
-        } else if (g_shop_seen_npc != g_last_ignored_shop_npc) {
-            g_last_ignored_shop_npc = g_shop_seen_npc;
+        } else if (seen_npc != g_last_ignored_shop_npc) {
+            g_last_ignored_shop_npc = seen_npc;
             const char* st = dComIfGp_getStartStageName();
             char msg[128];
             snprintf(msg, sizeof(msg),
                      "FOV Slider: ignored shop_process from actor profile %d in %s (camera %d)",
-                     static_cast<int>(fopAcM_GetProfName(g_shop_seen_npc)), st != nullptr ? st : "?",
+                     static_cast<int>(fopAcM_GetProfName(seen_npc)), st != nullptr ? st : "?",
                      algorithm);
             svc_log->info(ctx, msg);
         }
@@ -508,17 +504,14 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
             svc_log->info(ctx, "FOV Slider: left the shop, slider on");
         }
 
-        // The title screen runs in a normal stage behind a 2D menu, with its own camera, so the
-        // slider would otherwise widen it and the cutscene step would scale it. The menu is an
-        // actor; while it exists the game's own framing is left alone.
-        // The title screen is a normal stage behind the 2D menu, with its own demo camera, so the
-        // cutscene step would scale its background. While the title menu actor is in the stage,
-        // the game's own framing is left alone.
-        g_title_view_logged = (fopAcM_SearchByName(fpcNm_TITLE_e) != nullptr);
-        if (g_title_view_logged) {
+        // The title screen is a normal stage behind a 2D menu, with its own camera and demo camera,
+        // so the slider would otherwise widen it and the cutscene step would scale its background.
+        // The menu is an actor; while it exists the game's own framing is left alone.
+        g_title_present = (fopAcM_SearchByName(fpcNm_TITLE_e) != nullptr);
+        if (g_title_present) {
             target = 1.0f;
             snap = true;
-        } else if (algorithm == kAlgorythmTalk || algorithm == kAlgorythmOneSide) {
+        } else if (is_conversation_camera(algorithm)) {
             // Conversations: the talk camera frames the speakers for its own FOV.
             target = 1.0f;
             if (!g_talk_view_logged) {
@@ -534,9 +527,9 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
 
             if (demo != 0) {
                 // Scripted story cutscenes (JStudio demos): 0 when none is active.
-                // The slider applies to cutscenes only when the cutscene option is on; otherwise
-                // the game's own framing is left alone, released at once so a cutscene never
-                // inherits a widened value from the frame before it.
+                // The main slider never applies to cutscenes; they have their own setting. When
+                // that is 100 (off) the game's own framing is left alone, released at once so a
+                // cutscene never inherits a widened value from the frame before it.
                 if (!cutscene_on) {
                     target = 1.0f;
                     snap = true;
@@ -569,12 +562,12 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     }
 
     // Cutscenes render from the demo camera's own FOV, not from mFovy, so scale that here - before
-    // the early return below, and whether or not the slider is otherwise excluded. Only when the
-    // cutscene option is switched on; off is the game's own framing, untouched.
+    // the early return below, and whether or not the slider is otherwise excluded. Only when
+    // Cutscene field of view is above 100; 100 is the game's own framing, untouched.
     //
-    // The multiplier is `want`, not `g_scale`: the demo branch above snapped g_scale to 1.0 to keep
-    // the widened value out of fopCamM, so g_scale is 1 here by design and would scale nothing.
-    if (demo != 0 && cutscene_on && !g_title_view_logged) {
+    // The multiplier is `cutscene_mult`, not `g_scale`: the demo branch above may have snapped
+    // g_scale to 1.0 to keep the widened value out of fopCamM, so it would scale nothing here.
+    if (demo != 0 && cutscene_on && !g_title_present) {
         // Cutscenes render from the demo camera's own FOV: camera_execute() takes fovy from
         // demoCamera->getFovy() and never looks at mFovy while a demo exists. So the scaled value
         // has to be written into the demo camera - writing mFovy here changes nothing on screen.
@@ -609,12 +602,9 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
                          static_cast<double>(base_fovy), static_cast<int>(limit));
                 svc_log->info(ctx, msg);
             }
-        } else if (scale_demo_fovy(step, base_fovy, &cutscene_fovy)) {
+        } else if (dDemo_camera_c* demo_cam = scale_demo_fovy(step, base_fovy, &cutscene_fovy)) {
             g_demo_skip_logged = false;
-            dDemo_camera_c* demo_cam = dDemo_c::getCamera();
-            if (demo_cam != nullptr) {
-                demo_cam->JSGSetProjectionFovy(cutscene_fovy);
-            }
+            demo_cam->JSGSetProjectionFovy(cutscene_fovy);
             if (!g_demo_view_logged) {
                 g_demo_view_logged = true;
                 char msg[128];
@@ -848,14 +838,14 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     g_scale = 1.0f;
     g_scale_pending = false;
     g_shop_ever_seen = false;
+    g_shop_seen_npc = nullptr;
     g_shop_room.valid = false;
     if (mods::hook::add_pre<CameraRun>(on_camera_run_pre) != MOD_OK) {
         svc_log->warn(mod_ctx,
                       "FOV Slider: could not hook dCamera_c::Run; the FOV may jump briefly after "
                       "an event");
     }
-    g_shop_hook_ok = mods::hook::add_pre<ShopProcess>(on_shop_process_pre) == MOD_OK;
-    if (!g_shop_hook_ok) {
+    if (mods::hook::add_pre<ShopProcess>(on_shop_process_pre) != MOD_OK) {
         svc_log->warn(mod_ctx,
                       "FOV Slider: could not hook dShopSystem_c::shop_process; "
                       "shop rooms are still detected, the counter flow is not");
