@@ -14,9 +14,11 @@
 // code never see a scaled value.
 //
 // Smooth transitions: the multiplier itself is eased toward its target a little every frame
-// (kEase), instead of being switched. Entering a conversation, event or cutscene eases the
-// multiplier to 1 (the game's own FOV); leaving eases it back to the slider value. Shop rooms and
-// scene changes snap, so a shop is never zoomed out even for a moment.
+// (kEase), instead of being switched. Entering an event or cutscene eases the multiplier to 1 (the
+// game's own FOV); leaving eases it back to the slider value. Shop rooms, scene changes and, by
+// default, the start and end of a conversation snap: the game cuts the camera at both ends of a
+// conversation, so a slide afterwards shows up as a zoom settling after the cut. The "Ease in and
+// out of conversations" option restores the slide.
 //
 // Menu: the mod has its own tab in the top bar of the Dusklight menu (register_menu_tab). Selecting
 // it opens a settings window (window_push) holding the same controls that the MODS panel shows.
@@ -244,12 +246,16 @@ ConfigVarHandle g_cutscene_scale = 0;  // int, 100..125 percent, 100 = game's ow
 ConfigVarHandle g_cutscene_limit = 0;  // int, 20..100, shots at or above this FOV are not widened
 ConfigVarHandle g_true_fov_var = 0;  // bool, true = slider is literal degrees, no softening
 ConfigVarHandle g_softening = 0;  // int, 0..100, 50 = default wide-angle softening
+ConfigVarHandle g_ease_talk = 0;  // bool, true = slide the FOV in and out of conversations
 
 // True while the title menu actor is in the stage: the title screen keeps the game's own FOV.
 bool g_title_present = false;
 
 // The multiplier currently applied to the game's FOV (1.0 = the game's own).
 float g_scale = 1.0f;
+
+// Whether the previous camera update was on a conversation camera, to detect the camera cut.
+bool g_was_conversation = false;
 
 // Shop flow (counter / browsing) timing, in camera frames (dCamera_c::mFrameCounter
 // advances once per Run(), i.e. once per frame).
@@ -463,6 +469,14 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     }
     bool snap = false;  // true: jump to the target instead of easing
 
+    // The game cuts the camera when a conversation starts and again when it ends. Snapping the FOV
+    // on that same frame hides it under the cut; easing would show as a zoom after the cut.
+    bool ease_talk = false;
+    svc_config->get_bool(ctx, g_ease_talk, &ease_talk);
+    const bool conversation = is_conversation_camera(algorithm);
+    const bool conversation_changed = conversation != g_was_conversation;
+    g_was_conversation = conversation;
+
     // The flow's frame stamp is refreshed here, where the camera's frame counter is available.
     const uint32_t frame = cam->mFrameCounter;
     g_camera_algorithm = algorithm;
@@ -548,7 +562,7 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
     }
 
     // A new scene starts from where the game wants it, with no visible slide.
-    if (scene_changed) {
+    if (scene_changed || (conversation_changed && !ease_talk)) {
         snap = true;
     }
 
@@ -681,6 +695,17 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     true_fov.config_var = g_true_fov_var;
     svc_ui->pane_add_control(mod_ctx, panel, &true_fov, nullptr);
 
+    UiControlDesc ease_talk = UI_CONTROL_DESC_INIT;
+    ease_talk.kind = UI_CONTROL_TOGGLE;
+    ease_talk.label = "Ease in and out of conversations";
+    ease_talk.help_rml =
+        "Off by default. The game cuts the camera when a conversation starts and ends, and the "
+        "field of view snaps to the game's own at the same moment so the cut stays clean. When on, "
+        "the field of view slides instead, which can look like a zoom settling after the cut.";
+    ease_talk.binding = UI_BINDING_CONFIG_VAR;
+    ease_talk.config_var = g_ease_talk;
+    svc_ui->pane_add_control(mod_ctx, panel, &ease_talk, nullptr);
+
     svc_ui->pane_add_section(mod_ctx, panel, "Cutscenes");
 
     UiControlDesc cutscene = UI_CONTROL_DESC_INIT;
@@ -801,6 +826,14 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     soft_desc.default_int = kSoftDefault;
     if (svc_config->register_var(mod_ctx, &soft_desc, &g_softening) != MOD_OK) {
         return mods::set_error(error, MOD_ERROR, "failed to register softening setting");
+    }
+
+    ConfigVarDesc ease_talk_desc = CONFIG_VAR_DESC_INIT;
+    ease_talk_desc.name = "ease_conversations";
+    ease_talk_desc.type = CONFIG_VAR_BOOL;
+    ease_talk_desc.default_bool = false;
+    if (svc_config->register_var(mod_ctx, &ease_talk_desc, &g_ease_talk) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register ease_conversations setting");
     }
 
     ConfigVarDesc true_fov = CONFIG_VAR_DESC_INIT;
