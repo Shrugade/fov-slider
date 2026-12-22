@@ -8,14 +8,14 @@
 // How it works: dCamera_c::Run() does `mFovy = mViewCache.mFovy;` right before it calls
 // bumpCheck(). mViewCache.mFovy is the game's own FOV state (the camera engines ease it toward
 // their target every frame); mFovy is the copy that gets stored on the camera and rendered. We
-// pre-hook bumpCheck and write ONLY mFovy (scaled). mViewCache.mFovy is never touched, so the
-// game's own easing keeps running exactly as in vanilla. A pre-hook on Run() hands the game its own
-// mFovy back at the start of every camera update, so the camera engines and the event save/restore
-// code never see a scaled value.
+// post-hook bumpCheck and scale ONLY mFovy, after collision and event-recovery logic has finished.
+// mViewCache.mFovy is never touched, so the game's own easing keeps running exactly as in vanilla.
+// A pre-hook on Run() hands the game its own mFovy back at the start of every camera update, so the
+// camera engines and the event save/restore code never see a scaled value.
 //
 // Smooth transitions: the multiplier itself is eased toward its target a little every frame
-// (kEase), instead of being switched. Entering an event or cutscene eases the multiplier to 1 (the
-// game's own FOV); leaving eases it back to the slider value. Shop rooms, scene changes and, by
+// (kEase), instead of being switched. Excluded contexts target 1 (the game's own FOV); scripted
+// event cameras use the configured share of the widening. Shop rooms, scene changes and, by
 // default, the start and end of a conversation snap: the game cuts the camera at both ends of a
 // conversation, so a slide afterwards shows up as a zoom settling after the cut. The "Ease in and
 // out of conversations" option restores the slide.
@@ -41,7 +41,7 @@
 //     talk camera (dCamera_c::talktoCamera) places the camera for its own FOV, so changing the FOV
 //     afterwards breaks its framing,
 //   - JStudio cutscenes (dDemo_c::getMode() != 0), unless Cutscene field of view is above 100,
-//   - events involving Auru,
+//   - events involving Auru, the Golden Wolf, or Hero's Shade,
 //   - the title screen.
 //
 // Where only PART of the widening is kept (the "Widening kept in events" setting, 0-100%,
@@ -352,6 +352,15 @@ bool is_auru(fopAc_ac_c* actor) {
     return actor != nullptr && fopAcM_GetProfName(actor) == fpcNm_NPC_RAFREL_e;
 }
 
+// The Golden Wolf and Hero's Shade are the actors in Wolf Link's howling sessions.
+bool is_howling_session_actor(fopAc_ac_c* actor) {
+    if (actor == nullptr) {
+        return false;
+    }
+    const int profile = fopAcM_GetProfName(actor);
+    return profile == fpcNm_NPC_GWOLF_e || profile == fpcNm_NPC_SHAD_e;
+}
+
 // True while an event owns the camera (the same test the game uses to switch to its "Event" type).
 bool is_scripted_camera(dCamera_c* cam) {
     return dComIfGp_evmng_cameraPlay() != 0 || cam->chkFlag(0x20000000);
@@ -394,15 +403,16 @@ HookAction on_camera_run_pre(ModContext*, void* args, void*, void*) {
     auto* cam = mods::arg<dCamera_c*>(args, 0);
     if (cam != nullptr && g_scale_pending) {
         g_scale_pending = false;
-        // Only if mFovy still holds what we wrote (something else may have set it since).
-        if (abs_f(static_cast<float>(cam->mFovy) - g_scaled_fovy) < 1.0f) {
+        // Only undo our write if the value still matches exactly. A tolerance can mistake a
+        // legitimate FOV during an event-camera transition for our output.
+        if (static_cast<float>(cam->mFovy) == g_scaled_fovy) {
             cam->mFovy = static_cast<f32>(g_pre_scale_fovy);
         }
     }
     return HOOK_CONTINUE;
 }
 
-// Runs right before dCamera_c::bumpCheck(), i.e. right after `mFovy = mViewCache.mFovy`.
+// Runs before dCamera_c::bumpCheck() to determine the multiplier for this frame.
 HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void* /*userdata*/) {
     auto* cam = mods::arg<dCamera_c*>(args, 0);  // arg 0 is `this`
     if (cam == nullptr) {
@@ -570,10 +580,15 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
                     snap = true;
                 }
             } else if (dComIfGp_event_runCheck() &&
-                       (is_auru(dComIfGp_event_getPt1()) || is_auru(dComIfGp_event_getPt2()) ||
+                       (is_auru(dComIfGp_event_getPt1()) ||
+                        is_auru(dComIfGp_event_getPt2()) ||
                         is_auru(dComIfGp_event_getTalkPartner()) ||
-                        is_auru(dComIfGp_event_getItemPartner()))) {
-                // Events involving Auru.
+                        is_auru(dComIfGp_event_getItemPartner()) ||
+                        is_howling_session_actor(dComIfGp_event_getPt1()) ||
+                        is_howling_session_actor(dComIfGp_event_getPt2()) ||
+                        is_howling_session_actor(dComIfGp_event_getTalkPartner()) ||
+                        is_howling_session_actor(dComIfGp_event_getItemPartner()))) {
+                // Auru's events and the Golden Wolf/Hero's Shade howling sessions.
                 target = 1.0f;
             } else if (scripted && staff >= 0) {
                 // Scripted event cameras, only while their camera script is running (this includes
@@ -659,20 +674,23 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
         g_demo_skip_logged = false;
     }
 
-    // Multiplier is 1: the game's FOV is used untouched, nothing to write.
-    if (abs_f(g_scale - 1.0f) < kScaleEpsilon) {
-        return HOOK_CONTINUE;
+    return HOOK_CONTINUE;
+}
+
+// Runs after bumpCheck() has finished event recovery and camera collision adjustments.
+void on_bump_check_post(ModContext*, void* args, void*, void*) {
+    auto* cam = mods::arg<dCamera_c*>(args, 0);
+    if (cam == nullptr || abs_f(g_scale - 1.0f) < kScaleEpsilon) {
+        return;
     }
 
-    // Scale the game's own FOV. Write ONLY mFovy: mViewCache.mFovy is the game's easing state and
-    // must stay the game's.
-    const float scaled = scale_fovy_tangent(static_cast<float>(cam->mViewCache.mFovy), g_scale);
-    g_pre_scale_fovy = static_cast<float>(cam->mFovy);
+    // Scale the camera's final FOV, after bumpCheck may have restored or interpolated it.
+    const float base_fovy = static_cast<float>(cam->mFovy);
+    const float scaled = scale_fovy_tangent(base_fovy, g_scale);
+    g_pre_scale_fovy = base_fovy;
     g_scaled_fovy = scaled;
     g_scale_pending = true;
     cam->mFovy = static_cast<f32>(scaled);
-
-    return HOOK_CONTINUE;
 }
 
 ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
@@ -726,7 +744,8 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
         "start of every area) keep this share of your field of view widening. 0 uses the game's "
         "own field of view there and slides wider afterwards; 100 keeps the full setting, which "
         "is smoothest but can show more than a scripted shot intended. Shops and conversations "
-        "always use the game's own view.";
+        "always use the game's own view. Auru's events and Golden Wolf/Hero's Shade howling sessions "
+        "also use the game's view.";
     keep.binding = UI_BINDING_CONFIG_VAR;
     keep.config_var = g_event_keep;
     keep.min = kKeepMin;
@@ -914,6 +933,11 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
         return mods::set_error(
             error, result, "failed to hook dCamera_c::bumpCheck (Dusklight version mismatch?)");
     }
+    result = mods::hook::add_post<CameraBumpCheck>(on_bump_check_post);
+    if (result != MOD_OK) {
+        return mods::set_error(
+            error, result, "failed to post-hook dCamera_c::bumpCheck (Dusklight version mismatch?)");
+    }
 
     // The other hooks are optional: each one that fails is reported and the rest still work.
     g_scale = 1.0f;
@@ -921,10 +945,10 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     g_shop_ever_seen = false;
     g_shop_seen_npc = nullptr;
     g_shop_room.valid = false;
-    if (mods::hook::add_pre<CameraRun>(on_camera_run_pre) != MOD_OK) {
-        svc_log->warn(mod_ctx,
-                      "FOV Slider: could not hook dCamera_c::Run; the FOV may jump briefly after "
-                      "an event");
+    result = mods::hook::add_pre<CameraRun>(on_camera_run_pre);
+    if (result != MOD_OK) {
+        return mods::set_error(
+            error, result, "failed to hook dCamera_c::Run (Dusklight version mismatch?)");
     }
     if (mods::hook::add_pre<ShopProcess>(on_shop_process_pre) != MOD_OK) {
         svc_log->warn(mod_ctx,
