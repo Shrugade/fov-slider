@@ -2,8 +2,9 @@
 //
 // Field of View, 45-120, default 60. It is a MULTIPLIER on the game's own vertical FOV: 60 means
 // "exactly what the game does", 90 means 1.5x wider, 45 means 0.75x (zoomed in). Related settings:
-// Wide-angle softening, True field of view, and for story cutscenes Cutscene field of view
-// (100-125%, 100 = the game's own framing) and Cutscene widening limit.
+// a separate optional Wolf Link FOV, Wide-angle softening, True field of view, and for story
+// cutscenes Cutscene field of view (100-125%, 100 = the game's own framing) and Cutscene widening
+// limit.
 //
 // How it works: dCamera_c::Run() does `mFovy = mViewCache.mFovy;` right before it calls
 // bumpCheck(). mViewCache.mFovy is the game's own FOV state (the camera engines ease it toward
@@ -253,12 +254,15 @@ dDemo_camera_c* scale_demo_fovy(float i_scale, float i_base_fovy, float* o_scale
 constexpr uint32_t kShopHoldFrames = 20;
 
 ConfigVarHandle g_fov = 0;  // int, 45..120, 60 = game default
+ConfigVarHandle g_wolf_fov = 0;  // int, 45..120, only used when separate Wolf FOV is enabled
+ConfigVarHandle g_separate_wolf_fov = 0;  // bool
 ConfigVarHandle g_cutscene_scale = 0;  // int, 100..125 percent, 100 = game's own cutscene FOV
 ConfigVarHandle g_cutscene_limit = 0;  // int, 20..100, shots at or above this FOV are not widened
 ConfigVarHandle g_true_fov_var = 0;  // bool, true = slider is literal degrees, no softening
 ConfigVarHandle g_softening = 0;  // int, 0..100, 50 = default wide-angle softening
 ConfigVarHandle g_ease_talk = 0;  // bool, true = slide the FOV in and out of conversations
 ConfigVarHandle g_event_keep = 0;  // int, 0..100 percent of the widening kept under event cameras
+bool g_use_wolf_fov = false;
 
 // True while the title menu actor is in the stage: the title screen keeps the game's own FOV.
 bool g_title_present = false;
@@ -377,6 +381,42 @@ int camera_algorithm(dCamera_c* cam) {
     return cam->mCamParam.Algorythmn();
 }
 
+void get_separate_wolf_fov(ModContext* ctx, void*, UiControlValue* out_value) {
+    bool enabled = false;
+    if (svc_config->get_bool(ctx, g_separate_wolf_fov, &enabled) != MOD_OK) {
+        svc_log->warn(ctx, "FOV Slider: could not read separate Wolf Link FOV setting");
+        return;
+    }
+    g_use_wolf_fov = enabled;
+    out_value->bool_value = enabled;
+}
+
+void set_separate_wolf_fov(
+    ModContext* ctx, void*, const UiControlValue* value) {
+    if (value->bool_value) {
+        int64_t current_fov = kFovDefault;
+        if (svc_config->get_int(ctx, g_fov, &current_fov) != MOD_OK) {
+            svc_log->warn(ctx, "FOV Slider: could not read Human Link FOV");
+            return;
+        }
+        if (current_fov < kFovMin) current_fov = kFovMin;
+        if (current_fov > kFovMax) current_fov = kFovMax;
+        if (svc_config->set_int(ctx, g_wolf_fov, current_fov) != MOD_OK) {
+            svc_log->warn(ctx, "FOV Slider: could not initialize separate Wolf Link FOV");
+            return;
+        }
+    }
+    if (svc_config->set_bool(ctx, g_separate_wolf_fov, value->bool_value) != MOD_OK) {
+        svc_log->warn(ctx, "FOV Slider: could not update separate Wolf Link FOV setting");
+        return;
+    }
+    g_use_wolf_fov = value->bool_value;
+}
+
+bool wolf_fov_disabled(ModContext*, void*) {
+    return !g_use_wolf_fov;
+}
+
 
 // Runs when a shop NPC starts up.
 HookAction on_shop_init_pre(ModContext* ctx, void* args, void*, void*) {
@@ -454,6 +494,14 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
 
     int64_t setting = kFovDefault;
     svc_config->get_int(ctx, g_fov, &setting);
+    if (cam->mIsWolf != 0 && g_use_wolf_fov) {
+        int64_t wolf_setting = setting;
+        if (svc_config->get_int(ctx, g_wolf_fov, &wolf_setting) == MOD_OK) {
+            setting = wolf_setting;
+        } else {
+            svc_log->warn(ctx, "FOV Slider: could not read Wolf Link FOV; using shared FOV");
+        }
+    }
     if (setting < kFovMin) setting = kFovMin;
     if (setting > kFovMax) setting = kFovMax;
 
@@ -707,9 +755,10 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
 
     UiControlDesc fov = UI_CONTROL_DESC_INIT;
     fov.kind = UI_CONTROL_NUMBER;
-    fov.label = "Field of View";
+    fov.label = "Human Link field of view";
     fov.help_rml =
-        "45 to 120. 60 is the game's own field of view. Lower zooms in, higher zooms out, "
+        "45 to 120. This is the Human Link field of view and the default for Wolf Link. 60 is "
+        "the game's own field of view. Lower zooms in, higher zooms out, "
         "scaled from whatever the game uses in each room. The widest settings are softened "
         "to limit stretching at the screen edges. Shops and conversations use the game's view.";
     fov.binding = UI_BINDING_CONFIG_VAR;
@@ -719,6 +768,37 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     fov.step = 1;
     fov.suffix = "\xC2\xB0";  // degree sign (UTF-8)
     result = svc_ui->pane_add_control(mod_ctx, panel, &fov, nullptr);
+    if (result != MOD_OK) {
+        return result;
+    }
+
+    UiControlDesc separate_wolf_fov = UI_CONTROL_DESC_INIT;
+    separate_wolf_fov.kind = UI_CONTROL_TOGGLE;
+    separate_wolf_fov.label = "Use separate Wolf Link field of view";
+    separate_wolf_fov.help_rml =
+        "Off by default. Wolf Link uses the Human Link setting until enabled. Enabling this "
+        "copies the current Human Link setting, which you can then adjust independently.";
+    separate_wolf_fov.binding = UI_BINDING_CALLBACKS;
+    separate_wolf_fov.get = get_separate_wolf_fov;
+    separate_wolf_fov.set = set_separate_wolf_fov;
+    result = svc_ui->pane_add_control(mod_ctx, panel, &separate_wolf_fov, nullptr);
+    if (result != MOD_OK) {
+        return result;
+    }
+
+    UiControlDesc wolf_fov = UI_CONTROL_DESC_INIT;
+    wolf_fov.kind = UI_CONTROL_NUMBER;
+    wolf_fov.label = "Wolf Link field of view";
+    wolf_fov.help_rml =
+        "45 to 120. Used while playing as Wolf Link when the separate setting is enabled.";
+    wolf_fov.binding = UI_BINDING_CONFIG_VAR;
+    wolf_fov.config_var = g_wolf_fov;
+    wolf_fov.is_disabled = wolf_fov_disabled;
+    wolf_fov.min = kFovMin;
+    wolf_fov.max = kFovMax;
+    wolf_fov.step = 1;
+    wolf_fov.suffix = "\xC2\xB0";
+    result = svc_ui->pane_add_control(mod_ctx, panel, &wolf_fov, nullptr);
     if (result != MOD_OK) {
         return result;
     }
@@ -894,6 +974,25 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     desc.default_int = kFovDefault;
     if (svc_config->register_var(mod_ctx, &desc, &g_fov) != MOD_OK) {
         return mods::set_error(error, MOD_ERROR, "failed to register fov setting");
+    }
+
+    ConfigVarDesc wolf_fov_desc = CONFIG_VAR_DESC_INIT;
+    wolf_fov_desc.name = "wolf_fov";
+    wolf_fov_desc.type = CONFIG_VAR_INT;
+    wolf_fov_desc.default_int = kFovDefault;
+    if (svc_config->register_var(mod_ctx, &wolf_fov_desc, &g_wolf_fov) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register wolf_fov setting");
+    }
+
+    ConfigVarDesc separate_wolf_fov_desc = CONFIG_VAR_DESC_INIT;
+    separate_wolf_fov_desc.name = "separate_wolf_fov";
+    separate_wolf_fov_desc.type = CONFIG_VAR_BOOL;
+    separate_wolf_fov_desc.default_bool = false;
+    if (svc_config->register_var(mod_ctx, &separate_wolf_fov_desc, &g_separate_wolf_fov) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register separate_wolf_fov setting");
+    }
+    if (svc_config->get_bool(mod_ctx, g_separate_wolf_fov, &g_use_wolf_fov) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to read separate_wolf_fov setting");
     }
 
     ConfigVarDesc cutscene = CONFIG_VAR_DESC_INIT;
