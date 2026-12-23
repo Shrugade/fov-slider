@@ -2,9 +2,8 @@
 //
 // Field of View, 45-120, default 60. It is a MULTIPLIER on the game's own vertical FOV: 60 means
 // "exactly what the game does", 90 means 1.5x wider, 45 means 0.75x (zoomed in). Related settings:
-// separate optional Wolf Link, per-area, and lock-on FOVs; Wide-angle softening; True field of view;
-// and for story cutscenes Cutscene field of view (100-125%, 100 = the game's own framing) and
-// Cutscene widening limit.
+// Wide-angle softening, True field of view, and for story cutscenes Cutscene field of view
+// (100-125%, 100 = the game's own framing) and Cutscene widening limit.
 //
 // How it works: dCamera_c::Run() does `mFovy = mViewCache.mFovy;` right before it calls
 // bumpCheck(). mViewCache.mFovy is the game's own FOV state (the camera engines ease it toward
@@ -203,7 +202,6 @@ constexpr float kScaleEpsilon = 0.002f;
 // mViewCache.mFovy directly with no easing, so multiplying it flips the FOV every update.
 constexpr int kAlgorythmTalk = 3;
 constexpr int kAlgorythmOneSide = 17;
-constexpr int kAlgorythmLockOn = 2;
 
 // True while the camera is on a conversation (talk or one-sided camera, e.g. a shop counter).
 bool is_conversation_camera(int algorithm) {
@@ -255,33 +253,12 @@ dDemo_camera_c* scale_demo_fovy(float i_scale, float i_base_fovy, float* o_scale
 constexpr uint32_t kShopHoldFrames = 20;
 
 ConfigVarHandle g_fov = 0;  // int, 45..120, 60 = game default
-ConfigVarHandle g_wolf_fov = 0;  // int, 45..120, only used when separate Wolf FOV is enabled
-ConfigVarHandle g_separate_wolf_fov = 0;  // bool
-ConfigVarHandle g_area_fov_enabled = 0;  // bool
-ConfigVarHandle g_lockon_fov = 0;  // int, 45..120, only used when enabled
-ConfigVarHandle g_lockon_fov_enabled = 0;  // bool
 ConfigVarHandle g_cutscene_scale = 0;  // int, 100..125 percent, 100 = game's own cutscene FOV
 ConfigVarHandle g_cutscene_limit = 0;  // int, 20..100, shots at or above this FOV are not widened
 ConfigVarHandle g_true_fov_var = 0;  // bool, true = slider is literal degrees, no softening
 ConfigVarHandle g_softening = 0;  // int, 0..100, 50 = default wide-angle softening
 ConfigVarHandle g_ease_talk = 0;  // bool, true = slide the FOV in and out of conversations
 ConfigVarHandle g_event_keep = 0;  // int, 0..100 percent of the widening kept under event cameras
-bool g_use_wolf_fov = false;
-bool g_use_area_fov = false;
-bool g_use_lockon_fov = false;
-
-constexpr size_t kMaxAreaProfiles = 256;
-struct AreaFovProfile {
-    char stage[16];
-    ConfigVarHandle human_fov;
-    ConfigVarHandle wolf_fov;
-};
-AreaFovProfile g_area_profiles[kMaxAreaProfiles] = {};
-size_t g_area_profile_count = 0;
-char g_active_stage[16] = {};
-bool g_active_is_wolf = false;
-bool g_active_area_fov_available = false;
-int64_t g_active_form_fov = kFovDefault;
 
 // True while the title menu actor is in the stage: the title screen keeps the game's own FOV.
 bool g_title_present = false;
@@ -400,186 +377,6 @@ int camera_algorithm(dCamera_c* cam) {
     return cam->mCamParam.Algorythmn();
 }
 
-AreaFovProfile* find_area_profile(const char* stage) {
-    if (stage == nullptr) {
-        return nullptr;
-    }
-    for (size_t i = 0; i < g_area_profile_count; ++i) {
-        if (strncmp(g_area_profiles[i].stage, stage, sizeof(g_area_profiles[i].stage)) == 0) {
-            return &g_area_profiles[i];
-        }
-    }
-    return nullptr;
-}
-
-ConfigVarHandle ensure_area_fov(
-    ModContext* ctx, const char* stage, bool wolf, int64_t default_fov) {
-    if (stage == nullptr || stage[0] == '\0') {
-        return 0;
-    }
-
-    AreaFovProfile* profile = find_area_profile(stage);
-    if (profile == nullptr) {
-        if (g_area_profile_count >= kMaxAreaProfiles) {
-            svc_log->warn(ctx, "FOV Slider: area profile limit reached");
-            return 0;
-        }
-        profile = &g_area_profiles[g_area_profile_count++];
-        snprintf(profile->stage, sizeof(profile->stage), "%s", stage);
-    }
-
-    ConfigVarHandle& handle = wolf ? profile->wolf_fov : profile->human_fov;
-    if (handle != 0) {
-        return handle;
-    }
-
-    char name[64];
-    snprintf(name, sizeof(name), "area_fov_%s_%s", profile->stage, wolf ? "wolf" : "human");
-    ConfigVarDesc desc = CONFIG_VAR_DESC_INIT;
-    desc.name = name;
-    desc.type = CONFIG_VAR_INT;
-    desc.default_int = default_fov;
-    if (svc_config->register_var(ctx, &desc, &handle) != MOD_OK) {
-        handle = 0;
-        svc_log->warn(ctx, "FOV Slider: could not register area-specific FOV setting");
-    }
-    return handle;
-}
-
-int64_t current_area_fov_default(ModContext* ctx) {
-    int64_t fov = kFovDefault;
-    if (g_active_is_wolf && g_use_wolf_fov) {
-        if (svc_config->get_int(ctx, g_wolf_fov, &fov) != MOD_OK) {
-            fov = g_active_form_fov;
-        }
-    } else if (svc_config->get_int(ctx, g_fov, &fov) != MOD_OK) {
-        fov = g_active_form_fov;
-    }
-    if (fov < kFovMin) fov = kFovMin;
-    if (fov > kFovMax) fov = kFovMax;
-    return fov;
-}
-
-ConfigVarHandle active_area_fov_handle(ModContext* ctx) {
-    if (!g_use_area_fov || g_active_stage[0] == '\0') {
-        return 0;
-    }
-    return ensure_area_fov(ctx, g_active_stage, g_active_is_wolf, current_area_fov_default(ctx));
-}
-
-void get_area_fov_enabled(ModContext* ctx, void*, UiControlValue* out_value) {
-    bool enabled = false;
-    if (svc_config->get_bool(ctx, g_area_fov_enabled, &enabled) != MOD_OK) {
-        svc_log->warn(ctx, "FOV Slider: could not read per-area FOV setting");
-        return;
-    }
-    g_use_area_fov = enabled;
-    out_value->bool_value = enabled;
-}
-
-void set_area_fov_enabled(ModContext* ctx, void*, const UiControlValue* value) {
-    if (svc_config->set_bool(ctx, g_area_fov_enabled, value->bool_value) != MOD_OK) {
-        svc_log->warn(ctx, "FOV Slider: could not update per-area FOV setting");
-        return;
-    }
-    g_use_area_fov = value->bool_value;
-}
-
-void get_area_fov(ModContext* ctx, void*, UiControlValue* out_value) {
-    ConfigVarHandle handle = active_area_fov_handle(ctx);
-    int64_t value = g_active_form_fov;
-    if (handle != 0 && svc_config->get_int(ctx, handle, &value) != MOD_OK) {
-        svc_log->warn(ctx, "FOV Slider: could not read current area's FOV");
-    }
-    out_value->int_value = value;
-}
-
-void set_area_fov(ModContext* ctx, void*, const UiControlValue* value) {
-    if (!g_use_area_fov) {
-        svc_log->warn(ctx, "FOV Slider: enable per-area FOV profiles before editing this value");
-        return;
-    }
-    ConfigVarHandle handle = active_area_fov_handle(ctx);
-    if (handle == 0) {
-        svc_log->warn(ctx, "FOV Slider: current area is not available for FOV settings");
-        return;
-    }
-    int64_t fov = value->int_value;
-    if (fov < kFovMin) fov = kFovMin;
-    if (fov > kFovMax) fov = kFovMax;
-    if (svc_config->set_int(ctx, handle, fov) != MOD_OK) {
-        svc_log->warn(ctx, "FOV Slider: could not save current area's FOV");
-    }
-}
-
-bool area_fov_disabled(ModContext*, void*) {
-    return !g_use_area_fov || !g_active_area_fov_available;
-}
-
-void get_lockon_fov_enabled(ModContext* ctx, void*, UiControlValue* out_value) {
-    bool enabled = false;
-    if (svc_config->get_bool(ctx, g_lockon_fov_enabled, &enabled) != MOD_OK) {
-        svc_log->warn(ctx, "FOV Slider: could not read lock-on FOV setting");
-        return;
-    }
-    g_use_lockon_fov = enabled;
-    out_value->bool_value = enabled;
-}
-
-void set_lockon_fov_enabled(ModContext* ctx, void*, const UiControlValue* value) {
-    if (value->bool_value) {
-        if (svc_config->set_int(ctx, g_lockon_fov, g_active_form_fov) != MOD_OK) {
-            svc_log->warn(ctx, "FOV Slider: could not initialize lock-on FOV");
-            return;
-        }
-    }
-    if (svc_config->set_bool(ctx, g_lockon_fov_enabled, value->bool_value) != MOD_OK) {
-        svc_log->warn(ctx, "FOV Slider: could not update lock-on FOV setting");
-        return;
-    }
-    g_use_lockon_fov = value->bool_value;
-}
-
-bool lockon_fov_disabled(ModContext*, void*) {
-    return !g_use_lockon_fov;
-}
-
-void get_separate_wolf_fov(ModContext* ctx, void*, UiControlValue* out_value) {
-    bool enabled = false;
-    if (svc_config->get_bool(ctx, g_separate_wolf_fov, &enabled) != MOD_OK) {
-        svc_log->warn(ctx, "FOV Slider: could not read separate Wolf Link FOV setting");
-        return;
-    }
-    g_use_wolf_fov = enabled;
-    out_value->bool_value = enabled;
-}
-
-void set_separate_wolf_fov(
-    ModContext* ctx, void*, const UiControlValue* value) {
-    if (value->bool_value) {
-        int64_t current_fov = kFovDefault;
-        if (svc_config->get_int(ctx, g_fov, &current_fov) != MOD_OK) {
-            svc_log->warn(ctx, "FOV Slider: could not read Human Link FOV");
-            return;
-        }
-        if (current_fov < kFovMin) current_fov = kFovMin;
-        if (current_fov > kFovMax) current_fov = kFovMax;
-        if (svc_config->set_int(ctx, g_wolf_fov, current_fov) != MOD_OK) {
-            svc_log->warn(ctx, "FOV Slider: could not initialize separate Wolf Link FOV");
-            return;
-        }
-    }
-    if (svc_config->set_bool(ctx, g_separate_wolf_fov, value->bool_value) != MOD_OK) {
-        svc_log->warn(ctx, "FOV Slider: could not update separate Wolf Link FOV setting");
-        return;
-    }
-    g_use_wolf_fov = value->bool_value;
-}
-
-bool wolf_fov_disabled(ModContext*, void*) {
-    return !g_use_wolf_fov;
-}
-
 
 // Runs when a shop NPC starts up.
 HookAction on_shop_init_pre(ModContext* ctx, void* args, void*, void*) {
@@ -657,36 +454,8 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
 
     int64_t setting = kFovDefault;
     svc_config->get_int(ctx, g_fov, &setting);
-    if (cam->mIsWolf != 0 && g_use_wolf_fov) {
-        int64_t wolf_setting = setting;
-        if (svc_config->get_int(ctx, g_wolf_fov, &wolf_setting) == MOD_OK) {
-            setting = wolf_setting;
-        } else {
-            svc_log->warn(ctx, "FOV Slider: could not read Wolf Link FOV; using shared FOV");
-        }
-    }
     if (setting < kFovMin) setting = kFovMin;
     if (setting > kFovMax) setting = kFovMax;
-    g_active_is_wolf = cam->mIsWolf != 0;
-    const char* active_stage = dComIfGp_getStartStageName();
-    snprintf(g_active_stage, sizeof(g_active_stage), "%s",
-             active_stage != nullptr ? active_stage : "");
-    g_active_area_fov_available = false;
-    if (g_use_area_fov && active_stage != nullptr) {
-        ConfigVarHandle area_handle = ensure_area_fov(ctx, active_stage, g_active_is_wolf, setting);
-        if (area_handle != 0) {
-            int64_t area_setting = setting;
-            if (svc_config->get_int(ctx, area_handle, &area_setting) == MOD_OK) {
-                setting = area_setting;
-                g_active_area_fov_available = true;
-            } else {
-                svc_log->warn(ctx, "FOV Slider: could not read area-specific FOV; using form FOV");
-            }
-        }
-    }
-    if (setting < kFovMin) setting = kFovMin;
-    if (setting > kFovMax) setting = kFovMax;
-    g_active_form_fov = setting;
 
     // Trace: one log line whenever the camera in charge changes, even with the slider at 60.
     {
@@ -831,15 +600,6 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
                 // the entry camera at the start of every scene). Only part of the widening is
                 // kept, so the FOV does not sit at the game's value and then slide wider.
                 target = kept_target;
-            } else if (algorithm == kAlgorythmLockOn && g_use_lockon_fov) {
-                int64_t lockon_setting = kFovDefault;
-                if (svc_config->get_int(ctx, g_lockon_fov, &lockon_setting) == MOD_OK) {
-                    if (lockon_setting < kFovMin) lockon_setting = kFovMin;
-                    if (lockon_setting > kFovMax) lockon_setting = kFovMax;
-                    target = static_cast<float>(lockon_setting) / static_cast<float>(kFovDefault);
-                } else {
-                    svc_log->warn(ctx, "FOV Slider: could not read lock-on FOV; using form FOV");
-                }
             }
         }
     }
@@ -947,10 +707,9 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
 
     UiControlDesc fov = UI_CONTROL_DESC_INIT;
     fov.kind = UI_CONTROL_NUMBER;
-    fov.label = "Human Link field of view";
+    fov.label = "Field of View";
     fov.help_rml =
-        "45 to 120. This is the Human Link field of view and the default for Wolf Link. 60 is "
-        "the game's own field of view. Lower zooms in, higher zooms out, "
+        "45 to 120. 60 is the game's own field of view. Lower zooms in, higher zooms out, "
         "scaled from whatever the game uses in each room. The widest settings are softened "
         "to limit stretching at the screen edges. Shops and conversations use the game's view.";
     fov.binding = UI_BINDING_CONFIG_VAR;
@@ -960,102 +719,6 @@ ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
     fov.step = 1;
     fov.suffix = "\xC2\xB0";  // degree sign (UTF-8)
     result = svc_ui->pane_add_control(mod_ctx, panel, &fov, nullptr);
-    if (result != MOD_OK) {
-        return result;
-    }
-
-    UiControlDesc separate_wolf_fov = UI_CONTROL_DESC_INIT;
-    separate_wolf_fov.kind = UI_CONTROL_TOGGLE;
-    separate_wolf_fov.label = "Use separate Wolf Link field of view";
-    separate_wolf_fov.help_rml =
-        "Off by default. Wolf Link uses the Human Link setting until enabled. Enabling this "
-        "copies the current Human Link setting, which you can then adjust independently.";
-    separate_wolf_fov.binding = UI_BINDING_CALLBACKS;
-    separate_wolf_fov.get = get_separate_wolf_fov;
-    separate_wolf_fov.set = set_separate_wolf_fov;
-    result = svc_ui->pane_add_control(mod_ctx, panel, &separate_wolf_fov, nullptr);
-    if (result != MOD_OK) {
-        return result;
-    }
-
-    UiControlDesc wolf_fov = UI_CONTROL_DESC_INIT;
-    wolf_fov.kind = UI_CONTROL_NUMBER;
-    wolf_fov.label = "Wolf Link field of view";
-    wolf_fov.help_rml =
-        "45 to 120. Used while playing as Wolf Link when the separate setting is enabled.";
-    wolf_fov.binding = UI_BINDING_CONFIG_VAR;
-    wolf_fov.config_var = g_wolf_fov;
-    wolf_fov.is_disabled = wolf_fov_disabled;
-    wolf_fov.min = kFovMin;
-    wolf_fov.max = kFovMax;
-    wolf_fov.step = 1;
-    wolf_fov.suffix = "\xC2\xB0";
-    result = svc_ui->pane_add_control(mod_ctx, panel, &wolf_fov, nullptr);
-    if (result != MOD_OK) {
-        return result;
-    }
-
-    UiControlDesc area_fov_enabled = UI_CONTROL_DESC_INIT;
-    area_fov_enabled.kind = UI_CONTROL_TOGGLE;
-    area_fov_enabled.label = "Use FOV profiles per area";
-    area_fov_enabled.help_rml =
-        "Off by default. When enabled, Human Link and Wolf Link can each have a saved FOV for "
-        "the current stage. New stage profiles start from that form's current FOV.";
-    area_fov_enabled.binding = UI_BINDING_CALLBACKS;
-    area_fov_enabled.get = get_area_fov_enabled;
-    area_fov_enabled.set = set_area_fov_enabled;
-    result = svc_ui->pane_add_control(mod_ctx, panel, &area_fov_enabled, nullptr);
-    if (result != MOD_OK) {
-        return result;
-    }
-
-    UiControlDesc area_fov = UI_CONTROL_DESC_INIT;
-    area_fov.kind = UI_CONTROL_NUMBER;
-    area_fov.label = "Current area's field of view";
-    area_fov.help_rml =
-        "45 to 120. Saved for the current stage and Link's current form. These area settings "
-        "override the Human Link and Wolf Link defaults above.";
-    area_fov.binding = UI_BINDING_CALLBACKS;
-    area_fov.get = get_area_fov;
-    area_fov.set = set_area_fov;
-    area_fov.is_disabled = area_fov_disabled;
-    area_fov.min = kFovMin;
-    area_fov.max = kFovMax;
-    area_fov.step = 1;
-    area_fov.suffix = "\xC2\xB0";
-    result = svc_ui->pane_add_control(mod_ctx, panel, &area_fov, nullptr);
-    if (result != MOD_OK) {
-        return result;
-    }
-
-    UiControlDesc lockon_enabled = UI_CONTROL_DESC_INIT;
-    lockon_enabled.kind = UI_CONTROL_TOGGLE;
-    lockon_enabled.label = "Use separate lock-on field of view";
-    lockon_enabled.help_rml =
-        "Off by default. Lock-on uses the current form and area's FOV unless this is enabled. "
-        "Enabling copies the current gameplay FOV so you can tune combat framing independently.";
-    lockon_enabled.binding = UI_BINDING_CALLBACKS;
-    lockon_enabled.get = get_lockon_fov_enabled;
-    lockon_enabled.set = set_lockon_fov_enabled;
-    result = svc_ui->pane_add_control(mod_ctx, panel, &lockon_enabled, nullptr);
-    if (result != MOD_OK) {
-        return result;
-    }
-
-    UiControlDesc lockon_fov = UI_CONTROL_DESC_INIT;
-    lockon_fov.kind = UI_CONTROL_NUMBER;
-    lockon_fov.label = "Lock-on field of view";
-    lockon_fov.help_rml =
-        "45 to 120. Used while the game's lock-on camera is active when the separate lock-on "
-        "setting is enabled.";
-    lockon_fov.binding = UI_BINDING_CONFIG_VAR;
-    lockon_fov.config_var = g_lockon_fov;
-    lockon_fov.is_disabled = lockon_fov_disabled;
-    lockon_fov.min = kFovMin;
-    lockon_fov.max = kFovMax;
-    lockon_fov.step = 1;
-    lockon_fov.suffix = "\xC2\xB0";
-    result = svc_ui->pane_add_control(mod_ctx, panel, &lockon_fov, nullptr);
     if (result != MOD_OK) {
         return result;
     }
@@ -1231,55 +894,6 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     desc.default_int = kFovDefault;
     if (svc_config->register_var(mod_ctx, &desc, &g_fov) != MOD_OK) {
         return mods::set_error(error, MOD_ERROR, "failed to register fov setting");
-    }
-
-    ConfigVarDesc wolf_fov_desc = CONFIG_VAR_DESC_INIT;
-    wolf_fov_desc.name = "wolf_fov";
-    wolf_fov_desc.type = CONFIG_VAR_INT;
-    wolf_fov_desc.default_int = kFovDefault;
-    if (svc_config->register_var(mod_ctx, &wolf_fov_desc, &g_wolf_fov) != MOD_OK) {
-        return mods::set_error(error, MOD_ERROR, "failed to register wolf_fov setting");
-    }
-
-    ConfigVarDesc separate_wolf_fov_desc = CONFIG_VAR_DESC_INIT;
-    separate_wolf_fov_desc.name = "separate_wolf_fov";
-    separate_wolf_fov_desc.type = CONFIG_VAR_BOOL;
-    separate_wolf_fov_desc.default_bool = false;
-    if (svc_config->register_var(mod_ctx, &separate_wolf_fov_desc, &g_separate_wolf_fov) != MOD_OK) {
-        return mods::set_error(error, MOD_ERROR, "failed to register separate_wolf_fov setting");
-    }
-    if (svc_config->get_bool(mod_ctx, g_separate_wolf_fov, &g_use_wolf_fov) != MOD_OK) {
-        return mods::set_error(error, MOD_ERROR, "failed to read separate_wolf_fov setting");
-    }
-
-    ConfigVarDesc area_fov_enabled_desc = CONFIG_VAR_DESC_INIT;
-    area_fov_enabled_desc.name = "area_fov_enabled";
-    area_fov_enabled_desc.type = CONFIG_VAR_BOOL;
-    area_fov_enabled_desc.default_bool = false;
-    if (svc_config->register_var(mod_ctx, &area_fov_enabled_desc, &g_area_fov_enabled) != MOD_OK) {
-        return mods::set_error(error, MOD_ERROR, "failed to register area_fov_enabled setting");
-    }
-    if (svc_config->get_bool(mod_ctx, g_area_fov_enabled, &g_use_area_fov) != MOD_OK) {
-        return mods::set_error(error, MOD_ERROR, "failed to read area_fov_enabled setting");
-    }
-
-    ConfigVarDesc lockon_fov_desc = CONFIG_VAR_DESC_INIT;
-    lockon_fov_desc.name = "lockon_fov";
-    lockon_fov_desc.type = CONFIG_VAR_INT;
-    lockon_fov_desc.default_int = kFovDefault;
-    if (svc_config->register_var(mod_ctx, &lockon_fov_desc, &g_lockon_fov) != MOD_OK) {
-        return mods::set_error(error, MOD_ERROR, "failed to register lockon_fov setting");
-    }
-
-    ConfigVarDesc lockon_fov_enabled_desc = CONFIG_VAR_DESC_INIT;
-    lockon_fov_enabled_desc.name = "lockon_fov_enabled";
-    lockon_fov_enabled_desc.type = CONFIG_VAR_BOOL;
-    lockon_fov_enabled_desc.default_bool = false;
-    if (svc_config->register_var(mod_ctx, &lockon_fov_enabled_desc, &g_lockon_fov_enabled) != MOD_OK) {
-        return mods::set_error(error, MOD_ERROR, "failed to register lockon_fov_enabled setting");
-    }
-    if (svc_config->get_bool(mod_ctx, g_lockon_fov_enabled, &g_use_lockon_fov) != MOD_OK) {
-        return mods::set_error(error, MOD_ERROR, "failed to read lockon_fov_enabled setting");
     }
 
     ConfigVarDesc cutscene = CONFIG_VAR_DESC_INIT;
