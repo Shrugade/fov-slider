@@ -2,8 +2,9 @@
 //
 // Field of View, 45-120, default 60. It is a MULTIPLIER on the game's own vertical FOV: 60 means
 // "exactly what the game does", 90 means 1.5x wider, 45 means 0.75x (zoomed in). Related settings:
-// Wide-angle softening, True field of view, and for story cutscenes Cutscene field of view
-// (100-125%, 100 = the game's own framing) and Cutscene widening limit.
+// separate optional Wolf Link, per-area, and lock-on FOVs; Wide-angle softening; True field of view;
+// and for story cutscenes Cutscene field of view (100-125%, 100 = the game's own framing) and
+// Cutscene widening limit.
 //
 // How it works: dCamera_c::Run() does `mFovy = mViewCache.mFovy;` right before it calls
 // bumpCheck(). mViewCache.mFovy is the game's own FOV state (the camera engines ease it toward
@@ -21,7 +22,7 @@
 // out of conversations" option restores the slide.
 //
 // Menu: the mod has its own tab in the top bar of the Dusklight menu (register_menu_tab). Selecting
-// it opens a settings window (window_push) holding the same controls that the MODS panel shows.
+// it opens a settings window (window_push) with separate Gameplay, Events, Cutscenes, and Areas tabs.
 //
 // Build: this file needs the `game` feature. In CMakeLists.txt:
 //
@@ -202,6 +203,7 @@ constexpr float kScaleEpsilon = 0.002f;
 // mViewCache.mFovy directly with no easing, so multiplying it flips the FOV every update.
 constexpr int kAlgorythmTalk = 3;
 constexpr int kAlgorythmOneSide = 17;
+constexpr int kAlgorythmLockOn = 2;
 
 // True while the camera is on a conversation (talk or one-sided camera, e.g. a shop counter).
 bool is_conversation_camera(int algorithm) {
@@ -253,12 +255,67 @@ dDemo_camera_c* scale_demo_fovy(float i_scale, float i_base_fovy, float* o_scale
 constexpr uint32_t kShopHoldFrames = 20;
 
 ConfigVarHandle g_fov = 0;  // int, 45..120, 60 = game default
+ConfigVarHandle g_wolf_fov = 0;  // int, 45..120, only used when separate Wolf FOV is enabled
+ConfigVarHandle g_separate_wolf_fov = 0;  // bool
+ConfigVarHandle g_lockon_fov = 0;  // int, 45..120, only used when enabled
+ConfigVarHandle g_lockon_fov_enabled = 0;  // bool
 ConfigVarHandle g_cutscene_scale = 0;  // int, 100..125 percent, 100 = game's own cutscene FOV
 ConfigVarHandle g_cutscene_limit = 0;  // int, 20..100, shots at or above this FOV are not widened
 ConfigVarHandle g_true_fov_var = 0;  // bool, true = slider is literal degrees, no softening
 ConfigVarHandle g_softening = 0;  // int, 0..100, 50 = default wide-angle softening
 ConfigVarHandle g_ease_talk = 0;  // bool, true = slide the FOV in and out of conversations
 ConfigVarHandle g_event_keep = 0;  // int, 0..100 percent of the widening kept under event cameras
+bool g_use_wolf_fov = false;
+bool g_use_lockon_fov = false;
+
+enum class AreaCategory {
+    Province,
+    Field,
+    Dungeon,
+    Grotto,
+    Cave,
+    Other,
+};
+
+struct AreaFovProfile {
+    const char* id;
+    const char* label;
+    AreaCategory category;
+    ConfigVarHandle enabled;
+    ConfigVarHandle fov;
+    char enabled_label[64];
+    char fov_label[64];
+};
+
+AreaFovProfile g_area_profiles[] = {
+    {"ordon", "Ordon Province", AreaCategory::Province},
+    {"faron", "Faron Province", AreaCategory::Province},
+    {"eldin", "Eldin Province", AreaCategory::Province},
+    {"lanayru", "Lanayru Province", AreaCategory::Province},
+    {"gerudo", "Gerudo Desert", AreaCategory::Province},
+    {"hyrule_field", "Hyrule Field", AreaCategory::Field},
+    {"forest_temple", "Forest Temple", AreaCategory::Dungeon},
+    {"goron_mines", "Goron Mines", AreaCategory::Dungeon},
+    {"lakebed_temple", "Lakebed Temple", AreaCategory::Dungeon},
+    {"arbiters_grounds", "Arbiter's Grounds", AreaCategory::Dungeon},
+    {"snowpeak_ruins", "Snowpeak Ruins", AreaCategory::Dungeon},
+    {"temple_of_time", "Temple of Time", AreaCategory::Dungeon},
+    {"city_in_the_sky", "City in the Sky", AreaCategory::Dungeon},
+    {"palace_of_twilight", "Palace of Twilight", AreaCategory::Dungeon},
+    {"hyrule_castle", "Hyrule Castle", AreaCategory::Dungeon},
+    {"grottos", "Grottos", AreaCategory::Grotto},
+    {"ice_block_puzzle", "Ice Block Puzzle", AreaCategory::Cave},
+    {"cave_of_ordeals", "Cave of Ordeals", AreaCategory::Cave},
+    {"kakariko_cave", "Kakariko Gorge Lantern Cave", AreaCategory::Cave},
+    {"lake_hylia_cave", "Lake Hylia Lantern Cave", AreaCategory::Cave},
+    {"eldin_cave", "Bridge of Eldin Magnet Cave", AreaCategory::Cave},
+    {"faron_cave", "Faron Woods Cave", AreaCategory::Cave},
+    {"shades_realm", "Shades' Realm", AreaCategory::Other},
+    {"other", "Other areas", AreaCategory::Other},
+};
+
+AreaFovProfile* g_active_area = nullptr;
+int64_t g_active_form_fov = kFovDefault;
 
 // True while the title menu actor is in the stage: the title screen keeps the game's own FOV.
 bool g_title_present = false;
@@ -377,6 +434,193 @@ int camera_algorithm(dCamera_c* cam) {
     return cam->mCamParam.Algorythmn();
 }
 
+AreaFovProfile* find_area_profile(const char* id) {
+    if (id == nullptr) {
+        return nullptr;
+    }
+    for (auto& profile : g_area_profiles) {
+        if (strcmp(profile.id, id) == 0) {
+            return &profile;
+        }
+    }
+    return nullptr;
+}
+
+AreaFovProfile* area_for_stage(const char* stage) {
+    if (stage == nullptr || stage[0] == '\0') {
+        return nullptr;
+    }
+
+    struct StageArea {
+        const char* stage;
+        const char* area;
+    };
+    static constexpr StageArea kStageAreas[] = {
+        {"F_SP00", "ordon"},       {"F_SP103", "ordon"}, {"F_SP104", "ordon"},
+        {"R_SP01", "ordon"},
+        {"F_SP105", "faron"},      {"F_SP108", "faron"}, {"F_SP117", "faron"},
+        {"R_SP108", "faron"},
+        {"F_SP102", "eldin"},      {"F_SP109", "eldin"}, {"F_SP110", "eldin"},
+        {"F_SP111", "eldin"},      {"F_SP128", "eldin"}, {"R_SP109", "eldin"},
+        {"R_SP110", "eldin"},      {"R_SP128", "eldin"}, {"R_SP209", "eldin"},
+        {"F_SP112", "lanayru"},    {"F_SP113", "lanayru"}, {"F_SP114", "lanayru"},
+        {"F_SP115", "lanayru"},    {"F_SP116", "lanayru"}, {"F_SP122", "lanayru"},
+        {"F_SP126", "lanayru"},    {"F_SP127", "lanayru"}, {"R_SP116", "lanayru"},
+        {"R_SP127", "lanayru"},    {"R_SP160", "lanayru"}, {"R_SP161", "lanayru"},
+        {"F_SP118", "gerudo"},     {"F_SP124", "gerudo"}, {"F_SP125", "gerudo"},
+        {"F_SP121", "hyrule_field"}, {"F_SP123", "hyrule_field"},
+        {"F_SP200", "shades_realm"},
+        {"R_SP107", "hyrule_castle"}, {"R_SP301", "hyrule_castle"},
+        {"D_SB00", "ice_block_puzzle"}, {"D_SB01", "cave_of_ordeals"},
+        {"D_SB02", "kakariko_cave"}, {"D_SB03", "lake_hylia_cave"},
+        {"D_SB04", "eldin_cave"},    {"D_SB05", "grottos"},
+        {"D_SB06", "grottos"},       {"D_SB07", "grottos"},
+        {"D_SB08", "grottos"},       {"D_SB09", "grottos"},
+        {"D_SB10", "faron_cave"},
+    };
+    for (const auto& entry : kStageAreas) {
+        if (strcmp(stage, entry.stage) == 0) {
+            return find_area_profile(entry.area);
+        }
+    }
+
+    if (strncmp(stage, "D_SB05", 6) == 0 || strncmp(stage, "D_SB06", 6) == 0 ||
+        strncmp(stage, "D_SB07", 6) == 0 || strncmp(stage, "D_SB08", 6) == 0 ||
+        strncmp(stage, "D_SB09", 6) == 0) {
+        return find_area_profile("grottos");
+    }
+    if (strncmp(stage, "D_MN00", 6) == 0 || strncmp(stage, "D_MN05", 6) == 0) {
+        return find_area_profile("forest_temple");
+    }
+    if (strncmp(stage, "D_MN01", 6) == 0) return find_area_profile("lakebed_temple");
+    if (strncmp(stage, "D_MN03", 6) == 0 || strncmp(stage, "D_MN11", 6) == 0) {
+        return find_area_profile("snowpeak_ruins");
+    }
+    if (strncmp(stage, "D_MN04", 6) == 0) return find_area_profile("goron_mines");
+    if (strncmp(stage, "D_MN10", 6) == 0) return find_area_profile("arbiters_grounds");
+    if (strncmp(stage, "D_MN06", 6) == 0) return find_area_profile("temple_of_time");
+    if (strncmp(stage, "D_MN07", 6) == 0) return find_area_profile("city_in_the_sky");
+    if (strncmp(stage, "D_MN08", 6) == 0) return find_area_profile("palace_of_twilight");
+    if (strncmp(stage, "D_MN09", 6) == 0) return find_area_profile("hyrule_castle");
+    return find_area_profile("other");
+}
+
+void get_area_enabled(ModContext* ctx, void* user_data, UiControlValue* out_value) {
+    auto* profile = static_cast<AreaFovProfile*>(user_data);
+    bool enabled = false;
+    if (profile == nullptr || svc_config->get_bool(ctx, profile->enabled, &enabled) != MOD_OK) {
+        svc_log->warn(ctx, "FOV Slider: could not read area FOV toggle");
+        return;
+    }
+    out_value->bool_value = enabled;
+}
+
+void set_area_enabled(ModContext* ctx, void* user_data, const UiControlValue* value) {
+    auto* profile = static_cast<AreaFovProfile*>(user_data);
+    if (profile == nullptr) {
+        svc_log->warn(ctx, "FOV Slider: could not update area FOV toggle");
+        return;
+    }
+    if (svc_config->set_bool(ctx, profile->enabled, value->bool_value) != MOD_OK) {
+        svc_log->warn(ctx, "FOV Slider: could not update area FOV toggle");
+    }
+}
+
+bool area_fov_disabled(ModContext* ctx, void* user_data) {
+    auto* profile = static_cast<AreaFovProfile*>(user_data);
+    bool enabled = false;
+    return profile == nullptr ||
+           svc_config->get_bool(ctx, profile->enabled, &enabled) != MOD_OK || !enabled;
+}
+
+void get_area_fov(ModContext* ctx, void* user_data, UiControlValue* out_value) {
+    auto* profile = static_cast<AreaFovProfile*>(user_data);
+    int64_t fov = kFovDefault;
+    if (profile == nullptr || svc_config->get_int(ctx, profile->fov, &fov) != MOD_OK) {
+        svc_log->warn(ctx, "FOV Slider: could not read area FOV");
+        return;
+    }
+    out_value->int_value = fov;
+}
+
+void set_area_fov(ModContext* ctx, void* user_data, const UiControlValue* value) {
+    auto* profile = static_cast<AreaFovProfile*>(user_data);
+    if (profile == nullptr) {
+        svc_log->warn(ctx, "FOV Slider: could not save area FOV");
+        return;
+    }
+    int64_t fov = value->int_value;
+    if (fov < kFovMin) fov = kFovMin;
+    if (fov > kFovMax) fov = kFovMax;
+    if (svc_config->set_int(ctx, profile->fov, fov) != MOD_OK) {
+        svc_log->warn(ctx, "FOV Slider: could not save area FOV");
+    }
+}
+
+void get_lockon_fov_enabled(ModContext* ctx, void*, UiControlValue* out_value) {
+    bool enabled = false;
+    if (svc_config->get_bool(ctx, g_lockon_fov_enabled, &enabled) != MOD_OK) {
+        svc_log->warn(ctx, "FOV Slider: could not read lock-on FOV setting");
+        return;
+    }
+    g_use_lockon_fov = enabled;
+    out_value->bool_value = enabled;
+}
+
+void set_lockon_fov_enabled(ModContext* ctx, void*, const UiControlValue* value) {
+    if (value->bool_value) {
+        if (svc_config->set_int(ctx, g_lockon_fov, g_active_form_fov) != MOD_OK) {
+            svc_log->warn(ctx, "FOV Slider: could not initialize lock-on FOV");
+            return;
+        }
+    }
+    if (svc_config->set_bool(ctx, g_lockon_fov_enabled, value->bool_value) != MOD_OK) {
+        svc_log->warn(ctx, "FOV Slider: could not update lock-on FOV setting");
+        return;
+    }
+    g_use_lockon_fov = value->bool_value;
+}
+
+bool lockon_fov_disabled(ModContext*, void*) {
+    return !g_use_lockon_fov;
+}
+
+void get_separate_wolf_fov(ModContext* ctx, void*, UiControlValue* out_value) {
+    bool enabled = false;
+    if (svc_config->get_bool(ctx, g_separate_wolf_fov, &enabled) != MOD_OK) {
+        svc_log->warn(ctx, "FOV Slider: could not read separate Wolf Link FOV setting");
+        return;
+    }
+    g_use_wolf_fov = enabled;
+    out_value->bool_value = enabled;
+}
+
+void set_separate_wolf_fov(
+    ModContext* ctx, void*, const UiControlValue* value) {
+    if (value->bool_value) {
+        int64_t current_fov = kFovDefault;
+        if (svc_config->get_int(ctx, g_fov, &current_fov) != MOD_OK) {
+            svc_log->warn(ctx, "FOV Slider: could not read Human Link FOV");
+            return;
+        }
+        if (current_fov < kFovMin) current_fov = kFovMin;
+        if (current_fov > kFovMax) current_fov = kFovMax;
+        if (svc_config->set_int(ctx, g_wolf_fov, current_fov) != MOD_OK) {
+            svc_log->warn(ctx, "FOV Slider: could not initialize separate Wolf Link FOV");
+            return;
+        }
+    }
+    if (svc_config->set_bool(ctx, g_separate_wolf_fov, value->bool_value) != MOD_OK) {
+        svc_log->warn(ctx, "FOV Slider: could not update separate Wolf Link FOV setting");
+        return;
+    }
+    g_use_wolf_fov = value->bool_value;
+}
+
+bool wolf_fov_disabled(ModContext*, void*) {
+    return !g_use_wolf_fov;
+}
+
 
 // Runs when a shop NPC starts up.
 HookAction on_shop_init_pre(ModContext* ctx, void* args, void*, void*) {
@@ -454,8 +698,31 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
 
     int64_t setting = kFovDefault;
     svc_config->get_int(ctx, g_fov, &setting);
+    if (cam->mIsWolf != 0 && g_use_wolf_fov) {
+        int64_t wolf_setting = setting;
+        if (svc_config->get_int(ctx, g_wolf_fov, &wolf_setting) == MOD_OK) {
+            setting = wolf_setting;
+        } else {
+            svc_log->warn(ctx, "FOV Slider: could not read Wolf Link FOV; using shared FOV");
+        }
+    }
     if (setting < kFovMin) setting = kFovMin;
     if (setting > kFovMax) setting = kFovMax;
+    g_active_area = area_for_stage(dComIfGp_getStartStageName());
+    if (g_active_area != nullptr) {
+        bool enabled = false;
+        if (svc_config->get_bool(ctx, g_active_area->enabled, &enabled) == MOD_OK && enabled) {
+            int64_t area_setting = setting;
+            if (svc_config->get_int(ctx, g_active_area->fov, &area_setting) == MOD_OK) {
+                setting = area_setting;
+            } else {
+                svc_log->warn(ctx, "FOV Slider: could not read area FOV; using form FOV");
+            }
+        }
+    }
+    if (setting < kFovMin) setting = kFovMin;
+    if (setting > kFovMax) setting = kFovMax;
+    g_active_form_fov = setting;
 
     // Trace: one log line whenever the camera in charge changes, even with the slider at 60.
     {
@@ -600,6 +867,15 @@ HookAction on_bump_check_pre(ModContext* ctx, void* args, void* /*retval*/, void
                 // the entry camera at the start of every scene). Only part of the widening is
                 // kept, so the FOV does not sit at the game's value and then slide wider.
                 target = kept_target;
+            } else if (algorithm == kAlgorythmLockOn && g_use_lockon_fov) {
+                int64_t lockon_setting = kFovDefault;
+                if (svc_config->get_int(ctx, g_lockon_fov, &lockon_setting) == MOD_OK) {
+                    if (lockon_setting < kFovMin) lockon_setting = kFovMin;
+                    if (lockon_setting > kFovMax) lockon_setting = kFovMax;
+                    target = static_cast<float>(lockon_setting) / static_cast<float>(kFovDefault);
+                } else {
+                    svc_log->warn(ctx, "FOV Slider: could not read lock-on FOV; using form FOV");
+                }
             }
         }
     }
@@ -699,146 +975,318 @@ void on_bump_check_post(ModContext*, void* args, void*, void*) {
     cam->mFovy = static_cast<f32>(scaled);
 }
 
-ModResult build_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
-    ModResult result = svc_ui->pane_add_section(mod_ctx, panel, "Field of View");
-    if (result != MOD_OK) {
-        return result;
+enum class SettingsTab {
+    Gameplay,
+    Events,
+    Cutscenes,
+    Areas,
+};
+
+SettingsTab g_settings_tab_ids[] = {
+    SettingsTab::Gameplay,
+    SettingsTab::Events,
+    SettingsTab::Cutscenes,
+    SettingsTab::Areas,
+};
+
+void on_menu_tab_selected(ModContext* ctx, void* user_data);
+
+ModResult build_panel(ModContext*, UiElementHandle panel, void* user_data, ModError*) {
+    const auto tab = user_data != nullptr ? *static_cast<SettingsTab*>(user_data)
+                                          : SettingsTab::Gameplay;
+    ModResult result = MOD_OK;
+    if (tab == SettingsTab::Gameplay) {
+        result = svc_ui->pane_add_section(mod_ctx, panel, "Field of View");
+        if (result != MOD_OK) {
+            return result;
+        }
+
+        UiControlDesc fov = UI_CONTROL_DESC_INIT;
+        fov.kind = UI_CONTROL_NUMBER;
+        fov.label = "Human Link field of view";
+        fov.help_rml =
+            "45 to 120. This is the Human Link field of view and the default for Wolf Link. 60 is "
+            "the game's own field of view. Lower zooms in, higher zooms out, "
+            "scaled from whatever the game uses in each room. The widest settings are softened "
+            "to limit stretching at the screen edges. Shops and conversations use the game's view.";
+        fov.binding = UI_BINDING_CONFIG_VAR;
+        fov.config_var = g_fov;
+        fov.min = kFovMin;
+        fov.max = kFovMax;
+        fov.step = 1;
+        fov.suffix = "\xC2\xB0";  // degree sign (UTF-8)
+        result = svc_ui->pane_add_control(mod_ctx, panel, &fov, nullptr);
+        if (result != MOD_OK) {
+            return result;
+        }
+
+        UiControlDesc separate_wolf_fov = UI_CONTROL_DESC_INIT;
+        separate_wolf_fov.kind = UI_CONTROL_TOGGLE;
+        separate_wolf_fov.label = "Use separate Wolf Link field of view";
+        separate_wolf_fov.help_rml =
+            "Off by default. Wolf Link uses the Human Link setting until enabled. Enabling this "
+            "copies the current Human Link setting, which you can then adjust independently.";
+        separate_wolf_fov.binding = UI_BINDING_CALLBACKS;
+        separate_wolf_fov.get = get_separate_wolf_fov;
+        separate_wolf_fov.set = set_separate_wolf_fov;
+        result = svc_ui->pane_add_control(mod_ctx, panel, &separate_wolf_fov, nullptr);
+        if (result != MOD_OK) {
+            return result;
+        }
+
+        UiControlDesc wolf_fov = UI_CONTROL_DESC_INIT;
+        wolf_fov.kind = UI_CONTROL_NUMBER;
+        wolf_fov.label = "Wolf Link field of view";
+        wolf_fov.help_rml =
+            "45 to 120. Used while playing as Wolf Link when the separate setting is enabled.";
+        wolf_fov.binding = UI_BINDING_CONFIG_VAR;
+        wolf_fov.config_var = g_wolf_fov;
+        wolf_fov.is_disabled = wolf_fov_disabled;
+        wolf_fov.min = kFovMin;
+        wolf_fov.max = kFovMax;
+        wolf_fov.step = 1;
+        wolf_fov.suffix = "\xC2\xB0";
+        result = svc_ui->pane_add_control(mod_ctx, panel, &wolf_fov, nullptr);
+        if (result != MOD_OK) {
+            return result;
+        }
+
+        UiControlDesc lockon_enabled = UI_CONTROL_DESC_INIT;
+        lockon_enabled.kind = UI_CONTROL_TOGGLE;
+        lockon_enabled.label = "Use separate lock-on field of view";
+        lockon_enabled.help_rml =
+            "Off by default. Lock-on uses the current form and area's FOV unless this is enabled. "
+            "Enabling copies the current gameplay FOV so you can tune combat framing independently.";
+        lockon_enabled.binding = UI_BINDING_CALLBACKS;
+        lockon_enabled.get = get_lockon_fov_enabled;
+        lockon_enabled.set = set_lockon_fov_enabled;
+        result = svc_ui->pane_add_control(mod_ctx, panel, &lockon_enabled, nullptr);
+        if (result != MOD_OK) {
+            return result;
+        }
+
+        UiControlDesc lockon_fov = UI_CONTROL_DESC_INIT;
+        lockon_fov.kind = UI_CONTROL_NUMBER;
+        lockon_fov.label = "Lock-on field of view";
+        lockon_fov.help_rml =
+            "45 to 120. Used while the game's lock-on camera is active when the separate lock-on "
+            "setting is enabled.";
+        lockon_fov.binding = UI_BINDING_CONFIG_VAR;
+        lockon_fov.config_var = g_lockon_fov;
+        lockon_fov.is_disabled = lockon_fov_disabled;
+        lockon_fov.min = kFovMin;
+        lockon_fov.max = kFovMax;
+        lockon_fov.step = 1;
+        lockon_fov.suffix = "\xC2\xB0";
+        result = svc_ui->pane_add_control(mod_ctx, panel, &lockon_fov, nullptr);
+        if (result != MOD_OK) {
+            return result;
+        }
+
+        UiControlDesc soft = UI_CONTROL_DESC_INIT;
+        soft.kind = UI_CONTROL_NUMBER;
+        soft.label = "Wide-angle softening";
+        soft.help_rml =
+            "0 to 100, default 50. How much the widest views are held back to limit stretching at "
+            "the screen edges. Higher keeps the edges calmer but caps how wide the view can get; "
+            "0 is almost no softening. Has no effect while True field of view is on.";
+        soft.binding = UI_BINDING_CONFIG_VAR;
+        soft.config_var = g_softening;
+        soft.min = kSoftMin;
+        soft.max = kSoftMax;
+        soft.step = 5;
+        result = svc_ui->pane_add_control(mod_ctx, panel, &soft, nullptr);
+        if (result != MOD_OK) {
+            return result;
+        }
+
+        UiControlDesc true_fov = UI_CONTROL_DESC_INIT;
+        true_fov.kind = UI_CONTROL_TOGGLE;
+        true_fov.label = "True field of view";
+        true_fov.help_rml =
+            "Off by default. When on, the slider is literal degrees: 120 gives a 120 degree "
+            "vertical view when the game's own is 60. Nothing is softened, so the edges of the "
+            "screen stretch heavily at high values. Off keeps the wide end gentler.";
+        true_fov.binding = UI_BINDING_CONFIG_VAR;
+        true_fov.config_var = g_true_fov_var;
+        result = svc_ui->pane_add_control(mod_ctx, panel, &true_fov, nullptr);
+        if (result != MOD_OK) {
+            return result;
+        }
     }
 
-    UiControlDesc fov = UI_CONTROL_DESC_INIT;
-    fov.kind = UI_CONTROL_NUMBER;
-    fov.label = "Field of View";
-    fov.help_rml =
-        "45 to 120. 60 is the game's own field of view. Lower zooms in, higher zooms out, "
-        "scaled from whatever the game uses in each room. The widest settings are softened "
-        "to limit stretching at the screen edges. Shops and conversations use the game's view.";
-    fov.binding = UI_BINDING_CONFIG_VAR;
-    fov.config_var = g_fov;
-    fov.min = kFovMin;
-    fov.max = kFovMax;
-    fov.step = 1;
-    fov.suffix = "\xC2\xB0";  // degree sign (UTF-8)
-    result = svc_ui->pane_add_control(mod_ctx, panel, &fov, nullptr);
-    if (result != MOD_OK) {
-        return result;
+    if (tab == SettingsTab::Events) {
+        result = svc_ui->pane_add_section(mod_ctx, panel, "Events and conversations");
+        if (result != MOD_OK) {
+            return result;
+        }
+        UiControlDesc keep = UI_CONTROL_DESC_INIT;
+        keep.kind = UI_CONTROL_NUMBER;
+        keep.label = "Widening kept in events";
+        keep.help_rml =
+            "0 to 100 percent, default 50. Scripted event cameras (including the short one at the "
+            "start of every area) keep this share of your field of view widening. 0 uses the game's "
+            "own field of view there and slides wider afterwards; 100 keeps the full setting, which "
+            "is smoothest but can show more than a scripted shot intended. Shops and conversations "
+            "always use the game's own view. Auru's events and Golden Wolf/Hero's Shade howling sessions "
+            "also use the game's view.";
+        keep.binding = UI_BINDING_CONFIG_VAR;
+        keep.config_var = g_event_keep;
+        keep.min = kKeepMin;
+        keep.max = kKeepMax;
+        keep.step = 5;
+        keep.suffix = "%";
+        result = svc_ui->pane_add_control(mod_ctx, panel, &keep, nullptr);
+        if (result != MOD_OK) {
+            return result;
+        }
+
+        UiControlDesc ease_talk = UI_CONTROL_DESC_INIT;
+        ease_talk.kind = UI_CONTROL_TOGGLE;
+        ease_talk.label = "Ease in and out of conversations";
+        ease_talk.help_rml =
+            "Off by default. The game cuts the camera when a conversation starts and ends, and the "
+            "field of view snaps to the game's own at the same moment so the cut stays clean. When on, "
+            "the field of view slides instead, which can look like a zoom settling after the cut.";
+        ease_talk.binding = UI_BINDING_CONFIG_VAR;
+        ease_talk.config_var = g_ease_talk;
+        result = svc_ui->pane_add_control(mod_ctx, panel, &ease_talk, nullptr);
+        if (result != MOD_OK) {
+            return result;
+        }
     }
 
-    UiControlDesc soft = UI_CONTROL_DESC_INIT;
-    soft.kind = UI_CONTROL_NUMBER;
-    soft.label = "Wide-angle softening";
-    soft.help_rml =
-        "0 to 100, default 50. How much the widest views are held back to limit stretching at "
-        "the screen edges. Higher keeps the edges calmer but caps how wide the view can get; "
-        "0 is almost no softening. Has no effect while True field of view is on.";
-    soft.binding = UI_BINDING_CONFIG_VAR;
-    soft.config_var = g_softening;
-    soft.min = kSoftMin;
-    soft.max = kSoftMax;
-    soft.step = 5;
-    result = svc_ui->pane_add_control(mod_ctx, panel, &soft, nullptr);
-    if (result != MOD_OK) {
-        return result;
+    if (tab == SettingsTab::Cutscenes) {
+        result = svc_ui->pane_add_section(mod_ctx, panel, "Cutscenes");
+        if (result != MOD_OK) {
+            return result;
+        }
+
+        UiControlDesc cutscene = UI_CONTROL_DESC_INIT;
+        cutscene.kind = UI_CONTROL_NUMBER;
+        cutscene.label = "Cutscene field of view";
+        cutscene.help_rml =
+            "100 to 125 percent, default 100. How much wider story cutscenes are shown: 100 leaves "
+            "every cutscene exactly as the game framed it, 105 opens each shot by 5 percent, 125 by "
+            "25 percent. Cutscenes render from their own camera, so this scales that camera's "
+            "vertical field of view: the vertical framing is kept and the extra view opens sideways "
+            "inside the same letterbox. Independent of the Field of View setting above.";
+        cutscene.binding = UI_BINDING_CONFIG_VAR;
+        cutscene.config_var = g_cutscene_scale;
+        cutscene.min = kCutScaleMin;
+        cutscene.max = kCutScaleMax;
+        cutscene.step = 1;
+        cutscene.suffix = "%";
+        result = svc_ui->pane_add_control(mod_ctx, panel, &cutscene, nullptr);
+        if (result != MOD_OK) {
+            return result;
+        }
+
+        UiControlDesc cut_limit = UI_CONTROL_DESC_INIT;
+        cut_limit.kind = UI_CONTROL_NUMBER;
+        cut_limit.label = "Cutscene widening limit";
+        cut_limit.help_rml =
+            "20 to 100, default 40. Cutscene shots whose own field of view is at or above this are "
+            "left exactly as the game framed them, because widening a wide shot can reveal characters "
+            "the cutscene placed just off screen. Lower it if you still see things that should not be "
+            "there; 100 turns the limit off. Only used when Cutscene field of view is above 100.";
+        cut_limit.binding = UI_BINDING_CONFIG_VAR;
+        cut_limit.config_var = g_cutscene_limit;
+        cut_limit.min = kCutLimitMin;
+        cut_limit.max = kCutLimitMax;
+        cut_limit.step = 1;
+        cut_limit.suffix = "\xC2\xB0";  // degree sign (UTF-8)
+        result = svc_ui->pane_add_control(mod_ctx, panel, &cut_limit, nullptr);
+        if (result != MOD_OK) {
+            return result;
+        }
     }
 
-    UiControlDesc true_fov = UI_CONTROL_DESC_INIT;
-    true_fov.kind = UI_CONTROL_TOGGLE;
-    true_fov.label = "True field of view";
-    true_fov.help_rml =
-        "Off by default. When on, the slider is literal degrees: 120 gives a 120 degree "
-        "vertical view when the game's own is 60. Nothing is softened, so the edges of the "
-        "screen stretch heavily at high values. Off keeps the wide end gentler.";
-    true_fov.binding = UI_BINDING_CONFIG_VAR;
-    true_fov.config_var = g_true_fov_var;
-    result = svc_ui->pane_add_control(mod_ctx, panel, &true_fov, nullptr);
-    if (result != MOD_OK) {
-        return result;
-    }
+    if (tab == SettingsTab::Areas) {
+        result = svc_ui->pane_add_section(
+            mod_ctx, panel, "Area-specific field of view");
+        if (result != MOD_OK) {
+            return result;
+        }
+        static constexpr AreaCategory kCategories[] = {
+            AreaCategory::Province,
+            AreaCategory::Field,
+            AreaCategory::Dungeon,
+            AreaCategory::Grotto,
+            AreaCategory::Cave,
+            AreaCategory::Other,
+        };
+        static constexpr const char* kCategoryLabels[] = {
+            "Provinces",
+            "Hyrule Field",
+            "Dungeons",
+            "Grottos",
+            "Caves",
+            "Other areas",
+        };
+        for (size_t category_index = 0;
+             category_index < sizeof(kCategories) / sizeof(kCategories[0]); ++category_index) {
+            bool has_areas = false;
+            for (const auto& profile : g_area_profiles) {
+                if (profile.category == kCategories[category_index]) {
+                    has_areas = true;
+                    break;
+                }
+            }
+            if (!has_areas) {
+                continue;
+            }
+            result = svc_ui->pane_add_section(
+                mod_ctx, panel, kCategoryLabels[category_index]);
+            if (result != MOD_OK) {
+                return result;
+            }
+            for (auto& profile : g_area_profiles) {
+                if (profile.category != kCategories[category_index]) {
+                    continue;
+                }
+                UiControlDesc enabled = UI_CONTROL_DESC_INIT;
+                enabled.kind = UI_CONTROL_TOGGLE;
+                enabled.label = profile.enabled_label;
+                enabled.help_rml =
+                    "Off by default. When on, this area's FOV slider overrides the global setting "
+                    "only in this location.";
+                enabled.binding = UI_BINDING_CALLBACKS;
+                enabled.get = get_area_enabled;
+                enabled.set = set_area_enabled;
+                enabled.user_data = &profile;
+                result = svc_ui->pane_add_control(mod_ctx, panel, &enabled, nullptr);
+                if (result != MOD_OK) {
+                    return result;
+                }
 
-    UiControlDesc keep = UI_CONTROL_DESC_INIT;
-    keep.kind = UI_CONTROL_NUMBER;
-    keep.label = "Widening kept in events";
-    keep.help_rml =
-        "0 to 100 percent, default 50. Scripted event cameras (including the short one at the "
-        "start of every area) keep this share of your field of view widening. 0 uses the game's "
-        "own field of view there and slides wider afterwards; 100 keeps the full setting, which "
-        "is smoothest but can show more than a scripted shot intended. Shops and conversations "
-        "always use the game's own view. Auru's events and Golden Wolf/Hero's Shade howling sessions "
-        "also use the game's view.";
-    keep.binding = UI_BINDING_CONFIG_VAR;
-    keep.config_var = g_event_keep;
-    keep.min = kKeepMin;
-    keep.max = kKeepMax;
-    keep.step = 5;
-    keep.suffix = "%";
-    result = svc_ui->pane_add_control(mod_ctx, panel, &keep, nullptr);
-    if (result != MOD_OK) {
-        return result;
-    }
-
-    UiControlDesc ease_talk = UI_CONTROL_DESC_INIT;
-    ease_talk.kind = UI_CONTROL_TOGGLE;
-    ease_talk.label = "Ease in and out of conversations";
-    ease_talk.help_rml =
-        "Off by default. The game cuts the camera when a conversation starts and ends, and the "
-        "field of view snaps to the game's own at the same moment so the cut stays clean. When on, "
-        "the field of view slides instead, which can look like a zoom settling after the cut.";
-    ease_talk.binding = UI_BINDING_CONFIG_VAR;
-    ease_talk.config_var = g_ease_talk;
-    result = svc_ui->pane_add_control(mod_ctx, panel, &ease_talk, nullptr);
-    if (result != MOD_OK) {
-        return result;
-    }
-
-    result = svc_ui->pane_add_section(mod_ctx, panel, "Cutscenes");
-    if (result != MOD_OK) {
-        return result;
-    }
-
-    UiControlDesc cutscene = UI_CONTROL_DESC_INIT;
-    cutscene.kind = UI_CONTROL_NUMBER;
-    cutscene.label = "Cutscene field of view";
-    cutscene.help_rml =
-        "100 to 125 percent, default 100. How much wider story cutscenes are shown: 100 leaves "
-        "every cutscene exactly as the game framed it, 105 opens each shot by 5 percent, 125 by "
-        "25 percent. Cutscenes render from their own camera, so this scales that camera's "
-        "vertical field of view: the vertical framing is kept and the extra view opens sideways "
-        "inside the same letterbox. Independent of the Field of View setting above.";
-    cutscene.binding = UI_BINDING_CONFIG_VAR;
-    cutscene.config_var = g_cutscene_scale;
-    cutscene.min = kCutScaleMin;
-    cutscene.max = kCutScaleMax;
-    cutscene.step = 1;
-    cutscene.suffix = "%";
-    result = svc_ui->pane_add_control(mod_ctx, panel, &cutscene, nullptr);
-    if (result != MOD_OK) {
-        return result;
-    }
-
-    UiControlDesc cut_limit = UI_CONTROL_DESC_INIT;
-    cut_limit.kind = UI_CONTROL_NUMBER;
-    cut_limit.label = "Cutscene widening limit";
-    cut_limit.help_rml =
-        "20 to 100, default 40. Cutscene shots whose own field of view is at or above this are "
-        "left exactly as the game framed them, because widening a wide shot can reveal characters "
-        "the cutscene placed just off screen. Lower it if you still see things that should not be "
-        "there; 100 turns the limit off. Only used when Cutscene field of view is above 100.";
-    cut_limit.binding = UI_BINDING_CONFIG_VAR;
-    cut_limit.config_var = g_cutscene_limit;
-    cut_limit.min = kCutLimitMin;
-    cut_limit.max = kCutLimitMax;
-    cut_limit.step = 1;
-    cut_limit.suffix = "\xC2\xB0";  // degree sign (UTF-8)
-    result = svc_ui->pane_add_control(mod_ctx, panel, &cut_limit, nullptr);
-    if (result != MOD_OK) {
-        return result;
+                UiControlDesc fov = UI_CONTROL_DESC_INIT;
+                fov.kind = UI_CONTROL_NUMBER;
+                fov.label = profile.fov_label;
+                fov.help_rml =
+                    "45 to 120. Used only while this area's toggle is enabled. All grottos share "
+                    "one setting.";
+                fov.binding = UI_BINDING_CALLBACKS;
+                fov.get = get_area_fov;
+                fov.set = set_area_fov;
+                fov.is_disabled = area_fov_disabled;
+                fov.user_data = &profile;
+                fov.min = kFovMin;
+                fov.max = kFovMax;
+                fov.step = 1;
+                fov.suffix = "\xC2\xB0";
+                result = svc_ui->pane_add_control(mod_ctx, panel, &fov, nullptr);
+                if (result != MOD_OK) {
+                    return result;
+                }
+            }
+        }
     }
 
     return MOD_OK;
 }
 
-// ---- Top-bar menu tab ----------------------------------------------------------------------------
-// The tab in the menu bar only has a label and a callback. Selecting it opens a window whose single
-// tab is filled by the same build_panel() used for the MODS panel, so both places stay identical.
+// ---- Tabbed settings window ----------------------------------------------------------------------
 
 UiMenuTabHandle g_menu_tab = 0;
 UiWindowHandle g_window = 0;
@@ -851,8 +1299,20 @@ void on_window_closed(ModContext*, UiWindowHandle, void*) {
 
 // UiTabBuildFn: the first UiElementHandle is the pane to add controls to.
 ModResult build_window_tab(ModContext* ctx, UiWindowHandle, UiElementHandle pane, UiElementHandle,
-                           void*, ModError* error) {
-    return build_panel(ctx, pane, nullptr, error);
+                           void* user_data, ModError* error) {
+    return build_panel(ctx, pane, user_data, error);
+}
+
+ModResult build_mods_panel(ModContext*, UiElementHandle panel, void*, ModError*) {
+    ModResult result = svc_ui->pane_add_section(mod_ctx, panel, "Field of View");
+    if (result != MOD_OK) {
+        return result;
+    }
+    UiControlDesc open = UI_CONTROL_DESC_INIT;
+    open.kind = UI_CONTROL_BUTTON;
+    open.label = "Open FOV settings";
+    open.on_pressed = on_menu_tab_selected;
+    return svc_ui->pane_add_control(mod_ctx, panel, &open, nullptr);
 }
 
 // UiPressedFn: runs when the menu-bar tab is selected.
@@ -860,18 +1320,26 @@ void on_menu_tab_selected(ModContext* ctx, void*) {
     if (g_window_open) {
         return;  // already showing
     }
-    // Static so the descriptors outlive this call in case the UI service keeps pointers to them.
-    static UiTabDesc tab;
-    tab = UiTabDesc{};
-    tab.struct_size = sizeof(UiTabDesc);
-    tab.title = "Field of View";
-    tab.build = build_window_tab;
+    static UiTabDesc tabs[4];
+    static constexpr const char* kTabTitles[] = {
+        "Gameplay",
+        "Events",
+        "Cutscenes",
+        "Areas",
+    };
+    for (size_t i = 0; i < sizeof(tabs) / sizeof(tabs[0]); ++i) {
+        tabs[i] = UiTabDesc{};
+        tabs[i].struct_size = sizeof(UiTabDesc);
+        tabs[i].title = kTabTitles[i];
+        tabs[i].build = build_window_tab;
+        tabs[i].user_data = &g_settings_tab_ids[i];
+    }
 
     static UiWindowDesc win;
     win = UiWindowDesc{};
     win.struct_size = sizeof(UiWindowDesc);
-    win.tabs = &tab;
-    win.tab_count = 1;
+    win.tabs = tabs;
+    win.tab_count = sizeof(tabs) / sizeof(tabs[0]);
     win.on_closed = on_window_closed;
 
     UiWindowHandle handle = 0;
@@ -894,6 +1362,75 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     desc.default_int = kFovDefault;
     if (svc_config->register_var(mod_ctx, &desc, &g_fov) != MOD_OK) {
         return mods::set_error(error, MOD_ERROR, "failed to register fov setting");
+    }
+
+    ConfigVarDesc wolf_fov_desc = CONFIG_VAR_DESC_INIT;
+    wolf_fov_desc.name = "wolf_fov";
+    wolf_fov_desc.type = CONFIG_VAR_INT;
+    wolf_fov_desc.default_int = kFovDefault;
+    if (svc_config->register_var(mod_ctx, &wolf_fov_desc, &g_wolf_fov) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register wolf_fov setting");
+    }
+
+    ConfigVarDesc separate_wolf_fov_desc = CONFIG_VAR_DESC_INIT;
+    separate_wolf_fov_desc.name = "separate_wolf_fov";
+    separate_wolf_fov_desc.type = CONFIG_VAR_BOOL;
+    separate_wolf_fov_desc.default_bool = false;
+    if (svc_config->register_var(mod_ctx, &separate_wolf_fov_desc, &g_separate_wolf_fov) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register separate_wolf_fov setting");
+    }
+    if (svc_config->get_bool(mod_ctx, g_separate_wolf_fov, &g_use_wolf_fov) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to read separate_wolf_fov setting");
+    }
+
+    int64_t area_default_fov = kFovDefault;
+    if (svc_config->get_int(mod_ctx, g_fov, &area_default_fov) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to read default FOV for area profiles");
+    }
+    if (area_default_fov < kFovMin) area_default_fov = kFovMin;
+    if (area_default_fov > kFovMax) area_default_fov = kFovMax;
+
+    for (auto& profile : g_area_profiles) {
+        snprintf(profile.enabled_label, sizeof(profile.enabled_label), "Enable %s FOV", profile.label);
+        snprintf(profile.fov_label, sizeof(profile.fov_label), "%s FOV", profile.label);
+
+        char name[64];
+        ConfigVarDesc area_enabled_desc = CONFIG_VAR_DESC_INIT;
+        snprintf(name, sizeof(name), "area_fov_%s_enabled", profile.id);
+        area_enabled_desc.name = name;
+        area_enabled_desc.type = CONFIG_VAR_BOOL;
+        area_enabled_desc.default_bool = false;
+        if (svc_config->register_var(mod_ctx, &area_enabled_desc, &profile.enabled) != MOD_OK) {
+            return mods::set_error(error, MOD_ERROR, "failed to register area FOV toggle");
+        }
+
+        ConfigVarDesc area_fov_desc = CONFIG_VAR_DESC_INIT;
+        snprintf(name, sizeof(name), "area_fov_%s", profile.id);
+        area_fov_desc.name = name;
+        area_fov_desc.type = CONFIG_VAR_INT;
+        area_fov_desc.default_int = area_default_fov;
+        if (svc_config->register_var(mod_ctx, &area_fov_desc, &profile.fov) != MOD_OK) {
+            return mods::set_error(error, MOD_ERROR, "failed to register area FOV setting");
+        }
+    }
+
+    ConfigVarDesc lockon_fov_desc = CONFIG_VAR_DESC_INIT;
+    lockon_fov_desc.name = "lockon_fov";
+    lockon_fov_desc.type = CONFIG_VAR_INT;
+    lockon_fov_desc.default_int = kFovDefault;
+    if (svc_config->register_var(mod_ctx, &lockon_fov_desc, &g_lockon_fov) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register lockon_fov setting");
+    }
+
+    ConfigVarDesc lockon_fov_enabled_desc = CONFIG_VAR_DESC_INIT;
+    lockon_fov_enabled_desc.name = "lockon_fov_enabled";
+    lockon_fov_enabled_desc.type = CONFIG_VAR_BOOL;
+    lockon_fov_enabled_desc.default_bool = false;
+    if (svc_config->register_var(mod_ctx, &lockon_fov_enabled_desc, &g_lockon_fov_enabled) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to register lockon_fov_enabled setting");
+    }
+    if (svc_config->get_bool(mod_ctx, g_lockon_fov_enabled, &g_use_lockon_fov) != MOD_OK) {
+        return mods::set_error(error, MOD_ERROR, "failed to read lockon_fov_enabled setting");
     }
 
     ConfigVarDesc cutscene = CONFIG_VAR_DESC_INIT;
@@ -945,7 +1482,7 @@ MOD_EXPORT ModResult mod_initialize(ModError* error) {
     }
 
     UiModsPanelDesc panel = UI_MODS_PANEL_DESC_INIT;
-    panel.build = build_panel;
+    panel.build = build_mods_panel;
     if (svc_ui->register_mods_panel(mod_ctx, &panel) != MOD_OK) {
         return mods::set_error(error, MOD_ERROR, "failed to register settings panel");
     }
